@@ -12,7 +12,7 @@ pub const DEFAULT_MINI_BOUNDS: [f32; 3] = [22.0, 20.0, 196.0];
 
 const LEGEND_RECT: [f32; 4] = [782.0, 84.0, 346.0, 600.0];
 const FIT: Vec2 = Vec2::splat(0.5);
-const DEFAULT_MAP_EXTENT: f32 = 496.0;
+const DEFAULT_MAP_EXTENT: f32 = 848.0;
 const MINI_WORLD_SPAN: f32 = 210.0;
 const MAX_ZOOM: f32 = 6.0;
 const DRAG_SLOP_SQ: f32 = 25.0;
@@ -31,6 +31,7 @@ pub enum MarkerKind {
     Taxi,
     Courier,
     Transfer,
+    Paramedic,
     Destination,
     Waypoint,
     Grocery,
@@ -40,6 +41,11 @@ pub enum MarkerKind {
     Gang,
     Abandoned,
     Secret,
+    Restaurant,
+    CarDealership,
+    NuclearSite,
+    HorrorHouse,
+    DangerZone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,7 +54,7 @@ pub struct Marker {
     pub kind: MarkerKind,
 }
 
-const LEGEND: [(MarkerKind, &str); 16] = [
+const LEGEND: [(MarkerKind, &str); 22] = [
     (MarkerKind::Player, "Игрок"),
     (MarkerKind::Police, "Полиция"),
     (MarkerKind::Weapons, "Оружейный магазин"),
@@ -63,8 +69,14 @@ const LEGEND: [(MarkerKind, &str); 16] = [
     (MarkerKind::Taxi, "Работа: такси"),
     (MarkerKind::Courier, "Работа: курьер"),
     (MarkerKind::Transfer, "Работа: перегон"),
+    (MarkerKind::Paramedic, "Работа: скорая помощь"),
     (MarkerKind::Destination, "Цель задания"),
     (MarkerKind::Waypoint, "Личная метка / маршрут"),
+    (MarkerKind::Restaurant, "Ресторан"),
+    (MarkerKind::CarDealership, "Автосалон"),
+    (MarkerKind::NuclearSite, "Ядерная площадка"),
+    (MarkerKind::HorrorHouse, "Дом ужасов"),
+    (MarkerKind::DangerZone, "Опасная зона"),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +103,7 @@ pub struct MapView {
     route_place: Option<usize>,
     pointer: Vec2,
     press: PointerState,
+    danger_zone: Option<[f32; 4]>,
 }
 
 impl Default for MapView {
@@ -115,7 +128,15 @@ impl MapView {
             route_place: None,
             pointer: Vec2::splat(-1.0),
             press: PointerState::AwaitRelease,
+            danger_zone: None,
         }
+    }
+
+    /// World-space danger rectangle `[min_x, min_z, max_x, max_z]`, also shown on the minimap.
+    pub fn set_danger_zone(&mut self, zone: Option<[f32; 4]>) {
+        self.danger_zone = zone.filter(|zone| {
+            zone.iter().all(|value| value.is_finite()) && zone[0] < zone[2] && zone[1] < zone[3]
+        });
     }
 
     /// Fit the entire city and discard stale mouse input on opening. Keeps the waypoint.
@@ -143,11 +164,18 @@ impl MapView {
                 dragged: false,
             },
             PointerState::Idle if left && on_clear && self.waypoint.is_some() => {
-                PointerState::Clear { origin: pointer, moved: false }
+                PointerState::Clear {
+                    origin: pointer,
+                    moved: false,
+                }
             }
             // A press outside the controls cannot turn into a click by moving inside.
             PointerState::Idle if left => PointerState::AwaitRelease,
-            PointerState::Map { origin, last, dragged } if valid => {
+            PointerState::Map {
+                origin,
+                last,
+                dragged,
+            } if valid => {
                 let now_dragged = dragged || origin.distance_squared(pointer) >= DRAG_SLOP_SQ;
                 if now_dragged {
                     let delta = pointer - if dragged { last } else { origin };
@@ -155,7 +183,11 @@ impl MapView {
                     self.clamp_pan();
                 }
                 if left {
-                    PointerState::Map { origin, last: pointer, dragged: now_dragged }
+                    PointerState::Map {
+                        origin,
+                        last: pointer,
+                        dragged: now_dragged,
+                    }
                 } else {
                     place_waypoint = on_map && !now_dragged;
                     PointerState::Idle
@@ -173,7 +205,11 @@ impl MapView {
                 }
             }
             PointerState::Map { .. } | PointerState::Clear { .. } => {
-                if left { PointerState::AwaitRelease } else { PointerState::Idle }
+                if left {
+                    PointerState::AwaitRelease
+                } else {
+                    PointerState::Idle
+                }
             }
             state => state,
         };
@@ -183,12 +219,16 @@ impl MapView {
             if zoom != self.zoom {
                 let anchored_uv = self.full_projection().uv_at(pointer);
                 self.zoom = zoom;
-                self.center_uv = anchored_uv - (pointer - rect_center(FULL_MAP_RECT)) / (FULL_MAP_RECT[2] * zoom);
+                self.center_uv = anchored_uv
+                    - (pointer - rect_center(FULL_MAP_RECT)) / (FULL_MAP_RECT[2] * zoom);
                 self.clamp_pan();
             }
         }
         if place_waypoint {
-            let uv = self.full_projection().uv_at(pointer).clamp(Vec2::ZERO, Vec2::ONE);
+            let uv = self
+                .full_projection()
+                .uv_at(pointer)
+                .clamp(Vec2::ZERO, Vec2::ONE);
             let p = (uv - FIT) * (2.0 * self.extent);
             self.waypoint = Some(Vec3::new(p.x, 0.0, p.y));
             self.route_place = None;
@@ -201,7 +241,8 @@ impl MapView {
 
     pub fn set_waypoint(&mut self, pos: Vec3) {
         if pos.is_finite() {
-            let p = Vec2::new(pos.x, pos.z).clamp(Vec2::splat(-self.extent), Vec2::splat(self.extent));
+            let p =
+                Vec2::new(pos.x, pos.z).clamp(Vec2::splat(-self.extent), Vec2::splat(self.extent));
             self.waypoint = Some(Vec3::new(p.x, 0.0, p.y));
             self.route_place = None;
         }
@@ -242,31 +283,86 @@ impl MapView {
     }
 
     fn full_projection(&self) -> Projection {
-        Projection::new(FULL_MAP_RECT, self.center_uv, FULL_MAP_RECT[2] * self.zoom, 0.0)
+        Projection::new(
+            FULL_MAP_RECT,
+            self.center_uv,
+            FULL_MAP_RECT[2] * self.zoom,
+            0.0,
+        )
     }
 
     /// Draw the north-up fullscreen map. Supply the player separately from POI markers.
     /// Headings follow FGA: 0 faces +Z, and PI/2 faces +X.
     pub fn draw_full(&self, ui: &mut UiRenderer, player: Vec3, heading: f32, markers: &[Marker]) {
-        ui.grad_rect(0.0, 0.0, LOGICAL_W, LOGICAL_H, [0.017, 0.030, 0.060, 0.98], INK);
+        ui.grad_rect(
+            0.0,
+            0.0,
+            LOGICAL_W,
+            LOGICAL_H,
+            [0.017, 0.030, 0.060, 0.98],
+            INK,
+        );
         ui.rect(152.0, 34.0, 3.0, 28.0, ACCENT);
-        ui.text(FONT_BOLD, 166.0, 25.0, 38.0, PAPER, Align::Left, "КАРТА ГОРОДА");
-        ui.text(FONT_BOLD, 1128.0, 42.0, 15.0, ACCENT, Align::Right, "FGA / НАВИГАЦИЯ");
+        ui.text(
+            FONT_BOLD,
+            166.0,
+            25.0,
+            38.0,
+            PAPER,
+            Align::Left,
+            "КАРТА ГОРОДА",
+        );
+        ui.text(
+            FONT_BOLD,
+            1128.0,
+            42.0,
+            15.0,
+            ACCENT,
+            Align::Right,
+            "FGA / НАВИГАЦИЯ",
+        );
 
         self.draw_map(ui, self.full_projection(), player, heading, markers, false);
         self.draw_legend(ui, player, markers);
     }
 
     /// Draw the HUD minimap at [22, 20, 196]. Use the actual camera yaw when driving.
-    pub fn draw_mini(&self, ui: &mut UiRenderer, player: Vec3, heading: f32, camera_heading: f32, markers: &[Marker]) {
-        self.draw_mini_in(ui, DEFAULT_MINI_BOUNDS, player, heading, camera_heading, markers);
+    pub fn draw_mini(
+        &self,
+        ui: &mut UiRenderer,
+        player: Vec3,
+        heading: f32,
+        camera_heading: f32,
+        markers: &[Marker],
+    ) {
+        self.draw_mini_in(
+            ui,
+            DEFAULT_MINI_BOUNDS,
+            player,
+            heading,
+            camera_heading,
+            markers,
+        );
     }
 
     /// Draw a camera-up minimap at logical `[x, y, side]`. The player stays centered.
-    pub fn draw_mini_in(&self, ui: &mut UiRenderer, bounds: [f32; 3], player: Vec3, heading: f32, camera_heading: f32, markers: &[Marker]) {
+    pub fn draw_mini_in(
+        &self,
+        ui: &mut UiRenderer,
+        bounds: [f32; 3],
+        player: Vec3,
+        heading: f32,
+        camera_heading: f32,
+        markers: &[Marker],
+    ) {
         let [x, y, side] = bounds;
-        if !bounds.iter().all(|v| v.is_finite()) || side < 24.0 || !self.uv(player).is_finite()
-            || x >= LOGICAL_W || y >= LOGICAL_H || x + side <= 0.0 || y + side <= 0.0
+        if !bounds.iter().all(|v| v.is_finite())
+            || side < 24.0
+            || !self.uv(player).is_finite()
+            || x >= LOGICAL_W
+            || y >= LOGICAL_H
+            || x + side <= 0.0
+            || y + side <= 0.0
         {
             return;
         }
@@ -277,22 +373,86 @@ impl MapView {
     }
 
     fn target(&self, markers: &[Marker]) -> Option<Marker> {
-        self.waypoint.map(|pos| Marker { pos, kind: MarkerKind::Waypoint }).or_else(|| {
-            markers.iter().copied().find(|m| m.kind == MarkerKind::Destination && self.uv(m.pos).is_finite())
-        })
+        self.waypoint
+            .map(|pos| Marker {
+                pos,
+                kind: MarkerKind::Waypoint,
+            })
+            .or_else(|| {
+                markers
+                    .iter()
+                    .copied()
+                    .find(|m| m.kind == MarkerKind::Destination && self.uv(m.pos).is_finite())
+            })
     }
 
-    fn draw_map(&self, ui: &mut UiRenderer, view: Projection, player: Vec3, heading: f32, markers: &[Marker], mini: bool) {
+    fn draw_map(
+        &self,
+        ui: &mut UiRenderer,
+        view: Projection,
+        player: Vec3,
+        heading: f32,
+        markers: &[Marker],
+        mini: bool,
+    ) {
         let [x, y, w, h] = view.rect;
-        ui.rect(x - 4.0, y - 4.0, w + 8.0, h + 8.0, [0.003, 0.006, 0.012, 0.96]);
+        ui.rect(
+            x - 4.0,
+            y - 4.0,
+            w + 8.0,
+            h + 8.0,
+            [0.003, 0.006, 0.012, 0.96],
+        );
         ui.set_scissor(Some(view.rect));
         ui.rect(x, y, w, h, INK);
         if let (Some(map), Some((lo, hi))) = (ui.map_tex, view.visible_uv()) {
             let center = view.project((lo + hi) * 0.5);
             let half = (hi - lo) * (0.5 * view.scale);
             // UVs stay inside the baked texture even at city edges. Scissor crops the rotated quad.
-            ui.sprite_rot_rect(map, center.to_array(), half.to_array(), view.angle,
-                [lo.x, lo.y, hi.x, hi.y], [0.83, 0.91, 1.0, 1.0]);
+            ui.sprite_rot_rect(
+                map,
+                center.to_array(),
+                half.to_array(),
+                view.angle,
+                [lo.x, lo.y, hi.x, hi.y],
+                [0.83, 0.91, 1.0, 1.0],
+            );
+        }
+
+        if let Some([min_x, min_z, max_x, max_z]) = self.danger_zone {
+            let corners = [
+                view.project(self.uv(Vec3::new(min_x, 0.0, min_z))),
+                view.project(self.uv(Vec3::new(max_x, 0.0, min_z))),
+                view.project(self.uv(Vec3::new(max_x, 0.0, max_z))),
+                view.project(self.uv(Vec3::new(min_x, 0.0, max_z))),
+            ];
+            if corners.iter().all(|p| p.is_finite()) {
+                let fill = [0.72, 0.025, 0.055, 0.30];
+                ui.tri(
+                    corners[0].to_array(),
+                    corners[1].to_array(),
+                    corners[2].to_array(),
+                    fill,
+                );
+                ui.tri(
+                    corners[0].to_array(),
+                    corners[2].to_array(),
+                    corners[3].to_array(),
+                    fill,
+                );
+                for edge in 0..4 {
+                    let a = corners[edge];
+                    let b = corners[(edge + 1) % 4];
+                    ui.line(
+                        a.x,
+                        a.y,
+                        b.x,
+                        b.y,
+                        if mini { 1.2 } else { 2.2 },
+                        MarkerKind::DangerZone.color(),
+                    );
+                }
+            }
         }
 
         let player_px = view.project(self.uv(player));
@@ -336,7 +496,15 @@ impl MapView {
             Vec2::new(x + w - 20.0, y + 20.0)
         };
         ui.circle(north.x, north.y, 9.0, INK, 12);
-        ui.text(FONT_BOLD, north.x, north.y - 7.0, 12.0, PAPER, Align::Center, "С");
+        ui.text(
+            FONT_BOLD,
+            north.x,
+            north.y - 7.0,
+            12.0,
+            PAPER,
+            Align::Center,
+            "С",
+        );
 
         for m in markers {
             // Player and the user waypoint are owned by the view, and drawn on top.
@@ -355,8 +523,18 @@ impl MapView {
         }
         if visible(view.rect, player_px, 13.0) {
             let (sin, cos) = heading.sin_cos();
-            let forward = if heading.is_finite() { Vec2::new(sin, cos) } else { Vec2::NEG_Y };
-            draw_icon(ui, player_px, MarkerKind::Player, r + 1.8, view.rotation.rotate(forward));
+            let forward = if heading.is_finite() {
+                Vec2::new(sin, cos)
+            } else {
+                Vec2::NEG_Y
+            };
+            draw_icon(
+                ui,
+                player_px,
+                MarkerKind::Player,
+                r + 1.8,
+                view.rotation.rotate(forward),
+            );
         }
         ui.set_scissor(None);
         ui.rect_outline(x, y, w, h, 1.0, FRAME);
@@ -368,33 +546,95 @@ impl MapView {
         ui.grad_rect(x, y, w, h, [0.025, 0.044, 0.076, 1.0], INK);
         ui.rect_outline(x, y, w, h, 1.0, FRAME);
         ui.rect(x, y, 72.0, 2.0, ACCENT);
-        ui.text(FONT_BOLD, inset, y + 21.0, 22.0, PAPER, Align::Left, "ОБОЗНАЧЕНИЯ");
+        ui.text(
+            FONT_BOLD,
+            inset,
+            y + 21.0,
+            22.0,
+            PAPER,
+            Align::Left,
+            "ОБОЗНАЧЕНИЯ",
+        );
         for (i, &(kind, label)) in LEGEND.iter().enumerate() {
-            let iy = y + 63.0 + i as f32 * 23.0;
-            draw_icon(ui, Vec2::new(inset + 9.0, iy), kind, 7.5, Vec2::NEG_Y);
-            ui.text(FONT_UI, inset + 28.0, iy - 8.0, 14.0, PAPER, Align::Left, label);
+            let column = i / 11;
+            let row = i % 11;
+            let ix = inset + column as f32 * 148.0;
+            let iy = y + 63.0 + row as f32 * 25.0;
+            draw_icon(ui, Vec2::new(ix + 8.0, iy), kind, 7.0, Vec2::NEG_Y);
+            ui.text(
+                FONT_UI,
+                ix + 25.0,
+                iy - 7.5,
+                12.5,
+                PAPER,
+                Align::Left,
+                label,
+            );
         }
 
         ui.rect(inset, y + 442.0, w - 60.0, 1.0, FRAME);
-        ui.text(FONT_BOLD, inset, y + 459.0, 14.0, ACCENT, Align::Left, "УПРАВЛЕНИЕ КАРТОЙ");
-        for (i, (key, label)) in [("КОЛЕСО", "Масштаб"), ("ЛКМ + ДВИЖЕНИЕ", "Панорама"), ("ЩЕЛЧОК ЛКМ", "Метка и маршрут")].into_iter().enumerate() {
+        ui.text(
+            FONT_BOLD,
+            inset,
+            y + 459.0,
+            14.0,
+            ACCENT,
+            Align::Left,
+            "УПРАВЛЕНИЕ КАРТОЙ",
+        );
+        for (i, (key, label)) in [
+            ("КОЛЕСО", "Масштаб"),
+            ("ЛКМ + ДВИЖЕНИЕ", "Панорама"),
+            ("ЩЕЛЧОК ЛКМ", "Метка и маршрут"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let iy = y + 486.0 + i as f32 * 25.0;
             ui.text(FONT_BOLD, inset, iy, 13.0, MUTED, Align::Left, key);
-            ui.text(FONT_UI, x + w - 30.0, iy - 1.0, 15.0, PAPER, Align::Right, label);
+            ui.text(
+                FONT_UI,
+                x + w - 30.0,
+                iy - 1.0,
+                15.0,
+                PAPER,
+                Align::Right,
+                label,
+            );
         }
         if let Some(m) = self.target(markers) {
             let delta = m.pos - player;
             let distance = Vec2::new(delta.x, delta.z).length();
-            ui.text(FONT_BOLD, inset, y + 479.0, 15.0, m.kind.color(), Align::Left, &format!("ПО ПРЯМОЙ: {:.0} м", distance));
+            ui.text(
+                FONT_BOLD,
+                inset,
+                y + 479.0,
+                15.0,
+                m.kind.color(),
+                Align::Left,
+                &format!("ПО ПРЯМОЙ: {:.0} м", distance),
+            );
         }
 
         let [bx, by, bw, bh] = CLEAR_WAYPOINT_RECT;
         let enabled = self.waypoint.is_some();
         let hover = enabled && contains(CLEAR_WAYPOINT_RECT, self.pointer);
-        let fill = if hover { [0.078, 0.22, 0.24, 1.0] } else { [0.026, 0.051, 0.079, 1.0] };
+        let fill = if hover {
+            [0.078, 0.22, 0.24, 1.0]
+        } else {
+            [0.026, 0.051, 0.079, 1.0]
+        };
         ui.rect(bx, by, bw, bh, fill);
         ui.rect_outline(bx, by, bw, bh, 1.0, if hover { ACCENT } else { FRAME });
-        ui.text(FONT_BOLD, bx + bw * 0.5, by + 5.0, 16.0, if enabled { PAPER } else { MUTED }, Align::Center, "СБРОСИТЬ МЕТКУ");
+        ui.text(
+            FONT_BOLD,
+            bx + bw * 0.5,
+            by + 5.0,
+            16.0,
+            if enabled { PAPER } else { MUTED },
+            Align::Center,
+            "СБРОСИТЬ МЕТКУ",
+        );
     }
 }
 
@@ -411,7 +651,13 @@ impl Projection {
     fn new(rect: [f32; 4], uv_center: Vec2, scale: f32, angle: f32) -> Self {
         let angle = if angle.is_finite() { angle } else { 0.0 };
         let (sin, cos) = angle.sin_cos();
-        Self { rect, uv_center, scale, rotation: Vec2::new(cos, sin), angle }
+        Self {
+            rect,
+            uv_center,
+            scale,
+            rotation: Vec2::new(cos, sin),
+            angle,
+        }
     }
 
     fn center(self) -> Vec2 {
@@ -445,13 +691,20 @@ fn contains([x, y, w, h]: [f32; 4], p: Vec2) -> bool {
 }
 
 fn visible([x, y, w, h]: [f32; 4], p: Vec2, margin: f32) -> bool {
-    contains([x - margin, y - margin, w + margin * 2.0, h + margin * 2.0], p)
+    contains(
+        [x - margin, y - margin, w + margin * 2.0, h + margin * 2.0],
+        p,
+    )
 }
 
 fn pin_to_square(center: Vec2, p: Vec2, half: f32) -> Vec2 {
     let delta = p - center;
     let edge = delta.abs().max_element();
-    if edge > half && p.is_finite() { center + delta * (half / edge) } else { p }
+    if edge > half && p.is_finite() {
+        center + delta * (half / edge)
+    } else {
+        p
+    }
 }
 
 impl MarkerKind {
@@ -464,6 +717,7 @@ impl MarkerKind {
             Self::Taxi => [0.49, 0.91, 0.26, 1.0],
             Self::Courier => [0.44, 0.67, 1.0, 1.0],
             Self::Transfer => [0.75, 0.52, 1.0, 1.0],
+            Self::Paramedic => [0.30, 0.95, 0.62, 1.0],
             Self::Destination => [1.0, 0.84, 0.29, 1.0],
             Self::Waypoint => ACCENT,
             Self::Grocery => [0.42, 0.86, 0.48, 1.0],
@@ -473,6 +727,11 @@ impl MarkerKind {
             Self::Gang => [1.0, 0.16, 0.22, 1.0],
             Self::Abandoned => [0.62, 0.55, 0.43, 1.0],
             Self::Secret => [0.58, 1.0, 0.72, 1.0],
+            Self::Restaurant => [1.0, 0.66, 0.24, 1.0],
+            Self::CarDealership => [0.28, 0.68, 1.0, 1.0],
+            Self::NuclearSite => [0.76, 1.0, 0.28, 1.0],
+            Self::HorrorHouse => [0.68, 0.24, 0.92, 1.0],
+            Self::DangerZone => [1.0, 0.12, 0.18, 1.0],
         }
     }
 }
@@ -493,6 +752,10 @@ fn draw_icon(ui: &mut UiRenderer, p: Vec2, kind: MarkerKind, r: f32, forward: Ve
         MarkerKind::Police => {
             ui.rect(p.x - r * 0.62, p.y - r * 0.70, r * 1.24, r * 0.75, col);
             ui.tri(point(-0.62, 0.05), point(0.62, 0.05), point(0.0, 0.78), col);
+        }
+        MarkerKind::Paramedic => {
+            ui.rect(p.x - r * 0.16, p.y - r * 0.75, r * 0.32, r * 1.50, col);
+            ui.rect(p.x - r * 0.75, p.y - r * 0.16, r * 1.50, r * 0.32, col);
         }
         MarkerKind::Weapons => {
             ui.ring(p.x, p.y, r * 0.42, r * 0.70, 0.0, TAU, col, 10);
@@ -517,8 +780,19 @@ fn draw_icon(ui: &mut UiRenderer, p: Vec2, kind: MarkerKind, r: f32, forward: Ve
         }
         MarkerKind::Transfer => {
             for (dir, y) in [(1.0, -0.33), (-1.0, 0.33)] {
-                ui.rect(p.x - r * 0.71, p.y + r * (y - 0.13), r * 1.42, r * 0.26, col);
-                ui.tri(point(0.82 * dir, y), point(0.25 * dir, y - 0.32), point(0.25 * dir, y + 0.32), col);
+                ui.rect(
+                    p.x - r * 0.71,
+                    p.y + r * (y - 0.13),
+                    r * 1.42,
+                    r * 0.26,
+                    col,
+                );
+                ui.tri(
+                    point(0.82 * dir, y),
+                    point(0.25 * dir, y - 0.32),
+                    point(0.25 * dir, y + 0.32),
+                    col,
+                );
             }
         }
         MarkerKind::Destination => {
@@ -545,13 +819,27 @@ fn draw_icon(ui: &mut UiRenderer, p: Vec2, kind: MarkerKind, r: f32, forward: Ve
         }
         MarkerKind::Pool => {
             for y in [-0.35, 0.18] {
-                ui.line(p.x - r * 0.75, p.y + r * y, p.x + r * 0.75, p.y + r * y, r * 0.22, col);
+                ui.line(
+                    p.x - r * 0.75,
+                    p.y + r * y,
+                    p.x + r * 0.75,
+                    p.y + r * y,
+                    r * 0.22,
+                    col,
+                );
             }
         }
         MarkerKind::Amusement => {
             ui.ring(p.x, p.y, r * 0.25, r * 0.78, 0.0, TAU, col, 12);
             for a in [0.0, PI * 0.5, PI, PI * 1.5] {
-                ui.line(p.x, p.y, p.x + a.cos() * r * 0.76, p.y + a.sin() * r * 0.76, r * 0.12, col);
+                ui.line(
+                    p.x,
+                    p.y,
+                    p.x + a.cos() * r * 0.76,
+                    p.y + a.sin() * r * 0.76,
+                    r * 0.12,
+                    col,
+                );
             }
         }
         MarkerKind::Gang => {
@@ -559,14 +847,74 @@ fn draw_icon(ui: &mut UiRenderer, p: Vec2, kind: MarkerKind, r: f32, forward: Ve
             ui.rect(p.x - r * 0.82, p.y - r * 0.18, r * 1.64, r * 0.36, col);
         }
         MarkerKind::Abandoned => {
-            ui.tri(point(-0.86, -0.10), point(0.0, -0.86), point(0.86, -0.10), col);
+            ui.tri(
+                point(-0.86, -0.10),
+                point(0.0, -0.86),
+                point(0.86, -0.10),
+                col,
+            );
             ui.rect(p.x - r * 0.62, p.y - r * 0.08, r * 1.24, r * 0.82, col);
             ui.rect(p.x - r * 0.16, p.y + r * 0.22, r * 0.32, r * 0.52, INK);
         }
         MarkerKind::Secret => {
             ui.tri(point(0.0, -0.9), point(0.72, 0.0), point(0.0, 0.9), col);
             ui.tri(point(0.0, -0.9), point(-0.72, 0.0), point(0.0, 0.9), col);
-            ui.text(FONT_BOLD, p.x, p.y - r * 0.52, r * 1.1, INK, Align::Center, "?");
+            ui.text(
+                FONT_BOLD,
+                p.x,
+                p.y - r * 0.52,
+                r * 1.1,
+                INK,
+                Align::Center,
+                "?",
+            );
+        }
+        MarkerKind::Restaurant => {
+            ui.rect(p.x - r * 0.18, p.y - r * 0.85, r * 0.36, r * 1.7, col);
+            ui.ring(p.x, p.y + r * 0.52, r * 0.14, r * 0.34, PI, TAU, col, 8);
+            ui.line(
+                p.x - r * 0.68,
+                p.y - r * 0.28,
+                p.x + r * 0.68,
+                p.y - r * 0.28,
+                r * 0.18,
+                col,
+            );
+        }
+        MarkerKind::CarDealership => {
+            ui.rect(p.x - r * 0.75, p.y - r * 0.22, r * 1.5, r * 0.62, col);
+            ui.rect(p.x - r * 0.46, p.y - r * 0.58, r * 0.92, r * 0.42, col);
+            ui.circle(p.x - r * 0.48, p.y + r * 0.42, r * 0.2, col, 8);
+            ui.circle(p.x + r * 0.48, p.y + r * 0.42, r * 0.2, col, 8);
+        }
+        MarkerKind::NuclearSite => {
+            ui.circle(p.x, p.y, r * 0.22, INK, 8);
+            for a in [0.0, PI / 3.0, PI * 2.0 / 3.0] {
+                let direction = Vec2::new(a.cos(), a.sin());
+                let start = p + direction * r * 0.34;
+                let end = p + direction * r * 0.82;
+                ui.line(start.x, start.y, end.x, end.y, r * 0.30, col);
+            }
+        }
+        MarkerKind::HorrorHouse => {
+            ui.tri(
+                point(-0.86, -0.08),
+                point(0.0, -0.82),
+                point(0.86, -0.08),
+                col,
+            );
+            ui.rect(p.x - r * 0.62, p.y - r * 0.05, r * 1.24, r * 0.84, col);
+            ui.rect(p.x - r * 0.14, p.y + r * 0.22, r * 0.28, r * 0.57, INK);
+        }
+        MarkerKind::DangerZone => {
+            ui.tri(
+                point(0.0, -0.88),
+                point(-0.82, 0.72),
+                point(0.82, 0.72),
+                col,
+            );
+            ui.rect(p.x - r * 0.10, p.y - r * 0.30, r * 0.20, r * 0.62, INK);
+            ui.circle(p.x, p.y + r * 0.52, r * 0.10, INK, 8);
         }
     }
 }
@@ -592,7 +940,10 @@ mod tests {
         view.update(center, false, 4.0);
         view.reset_view();
         assert_eq!(view.waypoint(), Some(Vec3::ZERO));
-        assert_eq!(view.full_projection().visible_uv(), Some((Vec2::ZERO, Vec2::ONE)));
+        assert_eq!(
+            view.full_projection().visible_uv(),
+            Some((Vec2::ZERO, Vec2::ONE))
+        );
     }
 
     #[test]
@@ -604,10 +955,19 @@ mod tests {
         assert!(view.full_projection().uv_at(p).distance(before) < 1e-6);
         view.update(p, true, 0.0);
         view.update(p + Vec2::splat(2000.0), true, 0.0);
-        assert!(view.full_projection().uv_at(rect_center(FULL_MAP_RECT) - Vec2::splat(300.0)).length() < 1e-6);
+        assert!(
+            view.full_projection()
+                .uv_at(rect_center(FULL_MAP_RECT) - Vec2::splat(300.0))
+                .length()
+                < 1e-6
+        );
         view.update(p, true, 0.0);
         view.update(p, false, 0.0);
-        assert_eq!(view.waypoint(), None, "a drag returning to its origin must not place a waypoint");
+        assert_eq!(
+            view.waypoint(),
+            None,
+            "a drag returning to its origin must not place a waypoint"
+        );
     }
 
     #[test]
@@ -654,5 +1014,32 @@ mod tests {
         assert_eq!(lo.x, 0.0);
         assert_eq!(hi.y, 1.0);
         assert!(lo.y > 0.0 && hi.x < 1.0);
+    }
+
+    #[test]
+    fn danger_overlay_accepts_only_valid_world_rectangles() {
+        let mut view = MapView::default();
+        let zone = [-438.0, -438.0, -334.0, -334.0];
+        view.set_danger_zone(Some(zone));
+        assert_eq!(view.danger_zone, Some(zone));
+        view.set_danger_zone(Some([0.0, 0.0, -1.0, 2.0]));
+        assert_eq!(view.danger_zone, None);
+        view.set_danger_zone(Some([0.0, f32::NAN, 1.0, 2.0]));
+        assert_eq!(view.danger_zone, None);
+    }
+
+    #[test]
+    fn new_landmark_markers_have_distinct_colours() {
+        let colors = [
+            MarkerKind::Restaurant.color(),
+            MarkerKind::CarDealership.color(),
+            MarkerKind::NuclearSite.color(),
+            MarkerKind::HorrorHouse.color(),
+            MarkerKind::DangerZone.color(),
+        ];
+        for (i, color) in colors.iter().enumerate() {
+            assert!(color[3] > 0.99);
+            assert!(!colors[..i].contains(color));
+        }
     }
 }

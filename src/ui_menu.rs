@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn title_button_rows_match_existing_hitboxes() {
         assert_eq!(title_button_rect(0), [72.0, 292.0, 320.0, 36.0]);
-        assert_eq!(title_button_rect(8), [72.0, 628.0, 320.0, 36.0]);
+        assert_eq!(title_button_rect(7), [72.0, 586.0, 320.0, 36.0]);
     }
 
     #[test]

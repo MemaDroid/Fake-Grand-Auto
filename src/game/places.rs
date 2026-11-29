@@ -19,6 +19,10 @@ pub enum PlaceKind {
     Hospital,
     PoliceStation,
     Garage,
+    Restaurant,
+    CarDealership,
+    NuclearSite,
+    HorrorHouse,
 }
 
 impl PlaceKind {
@@ -38,6 +42,10 @@ impl PlaceKind {
             Self::Hospital => "Больница",
             Self::PoliceStation => "Полиция",
             Self::Garage => "Гараж",
+            Self::Restaurant => "Ресторан",
+            Self::CarDealership => "Автосалон",
+            Self::NuclearSite => "Ядерная площадка",
+            Self::HorrorHouse => "Особняк «Черный лес»",
         }
     }
 
@@ -51,6 +59,10 @@ impl PlaceKind {
                 | Self::Apartment
                 | Self::Abandoned
                 | Self::Secret
+                | Self::Restaurant
+                | Self::CarDealership
+                | Self::NuclearSite
+                | Self::HorrorHouse
         )
     }
 
@@ -69,6 +81,10 @@ impl PlaceKind {
                 | Self::Hospital
                 | Self::PoliceStation
                 | Self::Garage
+                | Self::Restaurant
+                | Self::CarDealership
+                | Self::NuclearSite
+                | Self::HorrorHouse
         )
     }
 }
@@ -85,7 +101,17 @@ pub struct Place {
 }
 
 impl Place {
+    pub fn access_point(self) -> Vec2 {
+        if self.kind.is_enterable() || matches!(self.kind, PlaceKind::Pool | PlaceKind::Amusement) {
+            self.door
+        } else {
+            self.pos
+        }
+    }
     pub fn has_secret(&self) -> bool {
+        if matches!(self.kind, PlaceKind::HorrorHouse | PlaceKind::NuclearSite) {
+            return false;
+        }
         self.kind == PlaceKind::Secret || (self.kind.is_enterable() && self.id % 5 == 0)
     }
 }
@@ -104,7 +130,10 @@ pub struct RoadGraph {
 
 impl Default for RoadGraph {
     fn default() -> Self {
-        Self { nodes: Vec::new(), edges: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        }
     }
 }
 
@@ -161,8 +190,16 @@ impl RoadGraph {
         let mut distance = f32::MAX;
         for z in 0..=N {
             let value = road_center(z);
-            for (a, b) in [(Vec2::new(road_center(0), value), Vec2::new(road_center(N), value)),
-                (Vec2::new(value, road_center(0)), Vec2::new(value, road_center(N)))] {
+            for (a, b) in [
+                (
+                    Vec2::new(road_center(0), value),
+                    Vec2::new(road_center(N), value),
+                ),
+                (
+                    Vec2::new(value, road_center(0)),
+                    Vec2::new(value, road_center(N)),
+                ),
+            ] {
                 let ab = b - a;
                 let t = ((pos - a).dot(ab) / ab.length_squared().max(1.0)).clamp(0.0, 1.0);
                 let candidate = a + ab * t;
@@ -260,7 +297,10 @@ pub struct PlaceRegistry {
 
 impl Default for PlaceRegistry {
     fn default() -> Self {
-        Self { places: Vec::new(), roads: RoadGraph::new() }
+        Self {
+            places: Vec::new(),
+            roads: RoadGraph::new(),
+        }
     }
 }
 
@@ -281,11 +321,22 @@ impl PlaceRegistry {
                 10 => PlaceKind::Abandoned,
                 15 => PlaceKind::PoliceStation,
                 16 => PlaceKind::Garage,
+                17 => PlaceKind::Restaurant,
+                18 => PlaceKind::CarDealership,
+                19 => PlaceKind::NuclearSite,
+                20 => PlaceKind::HorrorHouse,
                 _ => continue,
             };
             let grid = ((door.x + HALF) / crate::game::world::PITCH).floor() as i32;
             let grid_z = ((door.y + HALF) / crate::game::world::PITCH).floor() as i32;
-            registry.push(kind, center, door, building.place_name, Some(i), (grid, grid_z));
+            registry.push(
+                kind,
+                center,
+                door,
+                building.place_name,
+                Some(i),
+                (grid, grid_z),
+            );
         }
         let stops = [
             (3, 3, "Центральная"),
@@ -306,28 +357,56 @@ impl PlaceRegistry {
             );
         }
         let pool_pos = Vec2::new(block_center(3), block_center(4));
-        let pool_building = world.buildings.iter().position(|building| building.kind == 13);
+        let pool_building = world
+            .buildings
+            .iter()
+            .position(|building| building.kind == 13);
         registry.push(
             PlaceKind::Pool,
             pool_pos,
-            pool_building.map(|index| world.door_position(index)).unwrap_or(pool_pos + Vec2::new(0.0, -16.0)),
+            pool_building
+                .map(|index| world.door_position(index))
+                .unwrap_or(pool_pos + Vec2::new(0.0, -16.0)),
             "Городской бассейн",
             pool_building,
             (3, 4),
         );
         let amusement_pos = Vec2::new(block_center(7), block_center(3));
-        let amusement_building = world.buildings.iter().position(|building| building.kind == 14);
+        let amusement_building = world
+            .buildings
+            .iter()
+            .position(|building| building.kind == 14);
         registry.push(
             PlaceKind::Amusement,
             amusement_pos,
-            amusement_building.map(|index| world.door_position(index)).unwrap_or(amusement_pos + Vec2::new(-17.0, -9.0)),
+            amusement_building
+                .map(|index| world.door_position(index))
+                .unwrap_or(amusement_pos + Vec2::new(-17.0, -9.0)),
             "Луна-парк",
             amusement_building,
             (7, 3),
         );
-        let gang_pos = Vec2::new(block_center(0) + 16.0, block_center(0) + 16.0);
-        registry.push(PlaceKind::Gang, gang_pos, gang_pos + Vec2::new(40.0, 40.0), "Территория «Кобр»", None, (0, 0));
+        let gang_pos = world.danger_zone.center();
+        registry.push(
+            PlaceKind::Gang,
+            gang_pos,
+            Vec2::new(gang_pos.x, world.danger_zone.max.y + 3.0),
+            "Территория «Кобр»",
+            None,
+            (0, 0),
+        );
         registry
+    }
+
+    /// Stable residence selected at world-build time, independent of registry ordering.
+    pub fn home_place(&self, world: &World) -> Option<Place> {
+        let index = world.home_building?;
+        self.at_building(index)
+            .filter(|place| place.kind == PlaceKind::House)
+    }
+
+    pub fn home(&self, world: &World) -> Option<Place> {
+        self.home_place(world)
     }
 
     fn push(
@@ -340,7 +419,15 @@ impl PlaceRegistry {
         road: (i32, i32),
     ) {
         let id = self.places.len();
-        self.places.push(Place { id, kind, pos, door, name, building, road });
+        self.places.push(Place {
+            id,
+            kind,
+            pos,
+            door,
+            name,
+            building,
+            road,
+        });
     }
 
     pub fn get(&self, id: usize) -> Option<Place> {
@@ -352,19 +439,43 @@ impl PlaceRegistry {
             .iter()
             .copied()
             .filter(|place| predicate(place.kind))
-            .min_by(|a, b| a.pos.distance_squared(pos).partial_cmp(&b.pos.distance_squared(pos)).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| {
+                a.pos
+                    .distance_squared(pos)
+                    .partial_cmp(&b.pos.distance_squared(pos))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    }
+
+    pub fn nearest_access(&self, pos: Vec2, predicate: impl Fn(PlaceKind) -> bool) -> Option<Place> {
+        self.places
+            .iter()
+            .copied()
+            .filter(|place| predicate(place.kind))
+            .min_by(|a, b| {
+                a.access_point()
+                    .distance_squared(pos)
+                    .partial_cmp(&b.access_point().distance_squared(pos))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
     }
 
     pub fn at_building(&self, building: usize) -> Option<Place> {
-        self.places.iter().copied().find(|place| place.building == Some(building))
+        self.places
+            .iter()
+            .copied()
+            .find(|place| place.building == Some(building))
     }
 
     pub fn route_to(&self, from: Vec2, place: Place) -> Vec<Vec2> {
-        self.roads.route(from, place.pos)
+        self.roads.route(from, place.access_point())
     }
 
     pub fn collectibles(&self) -> impl Iterator<Item = Place> + '_ {
-        self.places.iter().copied().filter(|place| place.kind == PlaceKind::Secret)
+        self.places
+            .iter()
+            .copied()
+            .filter(|place| place.kind == PlaceKind::Secret)
     }
 }
 
@@ -373,13 +484,58 @@ mod tests {
     use super::*;
 
     fn place(id: usize, kind: PlaceKind) -> Place {
-        Place { id, kind, pos: Vec2::ZERO, door: Vec2::ZERO, name: "test", building: None, road: (0, 0) }
+        Place {
+            id,
+            kind,
+            pos: Vec2::ZERO,
+            door: Vec2::ZERO,
+            name: "test",
+            building: None,
+            road: (0, 0),
+        }
+    }
+
+    #[test]
+    fn ticket_interactions_use_cashier_doors() {
+        let mut registry = PlaceRegistry::default();
+        registry.push(
+            PlaceKind::Pool,
+            Vec2::ZERO,
+            Vec2::new(12.0, 0.0),
+            "pool",
+            None,
+            (0, 0),
+        );
+        registry.push(
+            PlaceKind::BusStop,
+            Vec2::new(11.0, 0.0),
+            Vec2::new(11.0, 4.0),
+            "stop",
+            None,
+            (0, 0),
+        );
+        let pool = registry.nearest_access(
+            Vec2::new(12.0, 0.0),
+            |kind| matches!(kind, PlaceKind::Pool | PlaceKind::BusStop),
+        );
+        assert_eq!(pool.map(|place| place.kind), Some(PlaceKind::Pool));
+        let stop = registry.nearest_access(
+            Vec2::new(11.0, 0.0),
+            |kind| matches!(kind, PlaceKind::Pool | PlaceKind::BusStop),
+        );
+        assert_eq!(stop.map(|place| place.kind), Some(PlaceKind::BusStop));
     }
 
     #[test]
     fn landmark_coordinates_match_visible_blocks() {
-        assert_eq!(Vec2::new(block_center(3), block_center(4)), Vec2::new(-160.0, -80.0));
-        assert_eq!(Vec2::new(block_center(7), block_center(3)), Vec2::new(160.0, -160.0));
+        assert_eq!(
+            Vec2::new(block_center(3), block_center(4)),
+            Vec2::new(-160.0, -80.0)
+        );
+        assert_eq!(
+            Vec2::new(block_center(7), block_center(3)),
+            Vec2::new(160.0, -160.0)
+        );
     }
 
     #[test]
@@ -388,6 +544,40 @@ mod tests {
         assert!(!place(4, PlaceKind::House).has_secret());
         assert!(place(1, PlaceKind::Secret).has_secret());
         assert!(!place(5, PlaceKind::Hospital).has_secret());
+        assert!(!place(5, PlaceKind::NuclearSite).has_secret());
+        assert!(!place(5, PlaceKind::HorrorHouse).has_secret());
+    }
+
+    #[test]
+    fn new_landmarks_are_enterable_bus_destinations() {
+        for kind in [
+            PlaceKind::Restaurant,
+            PlaceKind::CarDealership,
+            PlaceKind::NuclearSite,
+            PlaceKind::HorrorHouse,
+        ] {
+            assert!(kind.is_enterable());
+            assert!(kind.is_bus_destination());
+            assert!(!kind.name().is_empty());
+        }
+    }
+
+    #[test]
+    fn building_route_ends_at_the_entrance_not_inside_the_building() {
+        let registry = PlaceRegistry::default();
+        let destination = Place {
+            id: 0,
+            kind: PlaceKind::Restaurant,
+            pos: Vec2::new(80.0, 80.0),
+            door: Vec2::new(68.0, 80.0),
+            name: "restaurant",
+            building: Some(3),
+            road: (0, 0),
+        };
+        let from = Vec2::new(3.0, -7.0);
+        let route = registry.route_to(from, destination);
+        assert_eq!(route.first().copied(), Some(from));
+        assert_eq!(route.last().copied(), Some(destination.door));
     }
 
     #[test]

@@ -4,9 +4,6 @@ mod assets;
 mod assets_loader;
 mod game;
 mod gfx;
-mod guide;
-#[cfg(windows)]
-mod guide_webview;
 mod ui_menu;
 mod vehicle_radio;
 
@@ -15,7 +12,7 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3, Vec3Swizzles};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -24,17 +21,16 @@ use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use assets::Assets;
-use game::car::{self, Car, CarMeshes, Driver, KIND_POLICE, KIND_SEDAN, KIND_SPORT, KIND_SUV, KIND_VAN};
+use game::car::{self, Car, CarMeshes, DoorSide, Driver, KIND_POLICE, KIND_SEDAN, KIND_SPORT, KIND_SUV, KIND_VAN};
 use game::cheats::{CheatEffect, CheatState};
-use game::combat_ai;
 use game::controls::{Action, Bindings};
 use game::interiors::{Interior, InteriorCatalog, InteriorNpcState};
 use game::fx::Fx;
 use game::peds::{self, Appearance, CharacterAction, CharacterBatch, CharacterPose, Ped, PedMeshes, PED_CAT, PED_CIV, PED_DOG, PED_GANG, TOP_HOODIE, TOP_TEE};
-use game::jobs::{CarId, JobBoard, JobCar, JobKind, JobStatus};
+use game::jobs::{CarId, JobBoard, JobCar, JobKind, JobStatus, SavedJob, SavedJobState};
 use game::places::{Place, PlaceKind, PlaceRegistry};
-use game::player::{Bullet, FootMove, Grenade, Player, WEAPONS};
-use game::police::Police;
+use game::player::{Bullet, FootMove, Grenade, Player, WEAPONS, WEAPON_SLOTS, W_RPG};
+use game::police::{self, AirMeshes, Police};
 use game::shops::{self, ClothingSlot, Outfit, Profile, ShopKind, Wardrobe, WeaponAction, WEAPONS_CATALOG};
 use game::world::{self, Rng, World, N};
 use game::world_map::{MapView, Marker, MarkerKind};
@@ -47,9 +43,16 @@ const VERSION: &str = "1.1 BETA";
 const CITIES: [&str; 4] = ["ЛАЙМ-СИТИ", "ПОРТ-ФЕЙК", "СТАЛЬНОЙ БЕРЕГ", "НЬЮ-КОСТ"];
 const WEEKDAYS: [&str; 7] = ["ПН", "ВТ", "СР", "ЧТ", "ПТ", "СБ", "ВС"];
 const WEATHER: [&str; 4] = ["ЯСНО", "ОБЛАЧНО", "ДОЖДЬ", "ТУМАН"];
-const MENU_ITEMS: usize = 9;
+const MENU_ITEMS: usize = 8;
 const PAUSE_ITEMS: usize = 9;
 const SET_ITEMS: usize = 9;
+const MAP_DESTINATIONS: [(PlaceKind, &str); 5] = [
+    (PlaceKind::WeaponShop, "ОРУЖИЕ"),
+    (PlaceKind::ClothingShop, "ОДЕЖДА"),
+    (PlaceKind::GroceryShop, "ПРОДУКТЫ"),
+    (PlaceKind::Restaurant, "РЕСТОРАН"),
+    (PlaceKind::BusStop, "АВТОБУС"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -67,7 +70,6 @@ pub enum Mode {
     ConfirmSlot,
     Character,
     Cheats,
-    Guide,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -113,10 +115,17 @@ pub struct Hit {
     pub rect: [f32; 4],
 }
 
+pub struct Rocket {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub life: f32,
+}
+
 pub struct VehicleEntry {
     pub car: usize,
     pub time: f32,
     pub from: Vec3,
+    pub exiting: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -148,13 +157,17 @@ pub struct Game {
     pub world: World,
     pub places: PlaceRegistry,
     pub cars: Vec<Car>,
+    base_cars: Vec<Car>,
     pub cm: CarMeshes,
     pub pm: PedMeshes,
     pub fx: Fx,
     pub peds: Vec<Ped>,
+    base_peds: Vec<Ped>,
     pub player: Player,
     pub police: Police,
+    pub air_meshes: AirMeshes,
     pub bullets: Vec<Bullet>,
+    pub rockets: Vec<Rocket>,
     pub grenades: Vec<Grenade>,
     pub pickups: Vec<Pickup>,
     pub cop_ids: Vec<usize>,
@@ -203,13 +216,17 @@ pub struct Game {
     map: MapView,
     route_cd: f32,
     wardrobe: Wardrobe,
+    owned_cars: Vec<usize>,
+    player_car_deal: Option<usize>,
     interior_catalog: InteriorCatalog,
     interior: Option<Interior>,
     interior_return: Vec3,
     interior_states: BTreeMap<usize, Vec<InteriorNpcState>>,
     collected_secrets: BTreeMap<usize, bool>,
     cheats: CheatState,
+    pool_admitted: bool,
     shop_sel: usize,
+    nuclear_target: Option<usize>,
     preview_yaw: f32,
     preview_drag: bool,
     preview_pointer_x: f32,
@@ -225,6 +242,8 @@ pub struct Game {
     name_edit: String,
     rebinding: Option<Action>,
     skin_sel: usize,
+    hair_sel: usize,
+    horror_cd: f32,
     cheat_input: String,
     save_cd: f32,
     last_saved: Vec<u8>,
@@ -260,10 +279,11 @@ fn quad_mesh(tex: f32, w: f32, h: f32, uv: [f32; 4]) -> MeshBuilder {
 
 impl Game {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, r: &mut Renderer, assets: &Assets, seed: u32) -> Game {
-        let world = world::build(r, device, assets);
+        let mut world = world::build(r, device, assets);
         let places = PlaceRegistry::build(&world);
         r.ui.set_map(device, queue, world.map_dim, world.map_dim, &world.map);
         let cm = car::build_meshes(r, device, assets.uv(assets::TEX_WHEEL));
+        let air_meshes = police::build_air_meshes(r, device);
         let pm = peds::build_meshes(r, device);
         let interior_catalog = game::interiors::InteriorCatalog::new(r, device);
         let fx = Fx::new(r, device);
@@ -291,13 +311,15 @@ impl Game {
 
         // parked cars from world
         for (i, (p, yaw)) in world.parked.iter().enumerate() {
-            if i >= 14 {
+            if i >= 24 {
                 break;
             }
-            let kind = match rng.next() % 6 {
+            let kind = match rng.next() % 8 {
                 0 => KIND_SUV,
                 1 => KIND_VAN,
                 2 => KIND_SPORT,
+                3 => car::KIND_LUXURY,
+                4 => car::KIND_CLASSIC,
                 _ => KIND_SEDAN,
             };
             let col = car::palette_color(&mut rng, kind);
@@ -312,22 +334,54 @@ impl Game {
         cruiser.driver = Driver::None;
         cars.push(cruiser);
 
-        for _ in 0..42 {
-            cars.push(car::spawn_traffic_car(&mut rng, &world));
+        let traffic_avoid = world.start;
+        for _ in 0..68 {
+            if let Some(car) = car::spawn_traffic_car(&mut rng, &mut world, &cars, traffic_avoid) {
+                cars.push(car);
+            }
         }
 
         let mut peds: Vec<Ped> = Vec::new();
-        for i in 0..88 {
-            let p = if i < 64 { world.any_sidewalk_near(&mut rng, world.start, 105.0) } else { world.any_sidewalk(&mut rng) };
+        for i in 0..176 {
+            let p = if i < 112 { world.any_sidewalk_near(&mut rng, world.start, 135.0) } else { world.any_sidewalk(&mut rng) };
             peds.push(Ped::new(PED_CIV, p, &mut rng));
         }
+        for place in places.places.iter().filter(|place| place.kind == PlaceKind::Apartment).take(28) {
+            for _ in 0..2 {
+                if let Some(building) = place.building {
+                    if let Some(resident) = Ped::new_at_apartment_door(PED_CIV, building, &world, &mut rng) {
+                        peds.push(resident);
+                    }
+                }
+            }
+        }
+        for place in places.places.iter().filter(|place| matches!(place.kind, PlaceKind::Pool | PlaceKind::Amusement)) {
+            for i in 0..18 {
+                let mut spawned = false;
+                for attempt in 0..8 {
+                    let angle = i as f32 * 2.399 + attempt as f32 * 0.47;
+                    let radius = 5.0 + (i % 4) as f32 * 3.5 + attempt as f32 * 0.6;
+                    let mut pos = Vec3::new(place.pos.x + angle.cos() * radius, 0.0, place.pos.y + angle.sin() * radius);
+                    pos.y = world.ground_height(pos.x, pos.z);
+                    if world.water_at(pos.xz()).is_some() || world.collide_circle(&mut pos, 0.4).is_some() {
+                        continue;
+                    }
+                    peds.push(Ped::new(PED_CIV, pos, &mut rng));
+                    spawned = true;
+                    break;
+                }
+                if !spawned {
+                    break;
+                }
+            }
+        }
         if let Some(gang) = places.nearest(Vec2::new(-352.0, -352.0), |kind| kind == PlaceKind::Gang) {
-            for i in 0..7 {
-                let angle = i as f32 * TAU / 7.0;
+            for i in 0..12 {
+                let angle = i as f32 * TAU / 12.0;
                 let pos = Vec3::new(gang.pos.x + angle.cos() * 7.0, 0.0, gang.pos.y + angle.sin() * 7.0);
                 let mut member = Ped::new(PED_GANG, pos, &mut rng);
                 member.color = [0.18, 0.025, 0.035, 1.0];
-                member.home = pos;
+                member.home = Some(pos);
                 peds.push(member);
             }
         }
@@ -350,19 +404,33 @@ impl Game {
         let city_idx = (seed as usize) % CITIES.len();
         let jobs = JobBoard::new(&world);
         let map_extent = world.map_extent;
+        let danger_zone = world.danger_zone;
+        let mut map = MapView::new(map_extent);
+        map.set_danger_zone(Some([
+            danger_zone.min.x,
+            danger_zone.min.y,
+            danger_zone.max.x,
+            danger_zone.max.y,
+        ]));
         let last_seen = player.pos;
 
+        let base_cars = cars.clone();
+        let base_peds = peds.clone();
         let mut game = Game {
             world,
             places,
             cars,
+            base_cars,
             cm,
             pm,
             fx,
             peds,
+            base_peds,
             player,
             police: Police::new(),
+            air_meshes,
             bullets: Vec::new(),
+            rockets: Vec::new(),
             grenades: Vec::new(),
             pickups,
             cop_ids: Vec::new(),
@@ -408,16 +476,20 @@ impl Game {
             rng,
             earned_popup: 0.0,
             jobs,
-            map: MapView::new(map_extent),
+            map,
             route_cd: 0.0,
             wardrobe: Wardrobe::default(),
+            owned_cars: Vec::new(),
+            player_car_deal: None,
             interior_catalog,
             interior: None,
             interior_return: Vec3::ZERO,
             interior_states: BTreeMap::new(),
             collected_secrets: BTreeMap::new(),
             cheats: CheatState::default(),
+            pool_admitted: false,
             shop_sel: 0,
+            nuclear_target: None,
             preview_yaw: 0.0,
             preview_drag: false,
             preview_pointer_x: 0.0,
@@ -433,6 +505,8 @@ impl Game {
             name_edit: String::new(),
             rebinding: None,
             skin_sel: 0,
+            hair_sel: 0,
+            horror_cd: 0.0,
             cheat_input: String::new(),
             save_cd: 0.0,
             last_saved: Vec::new(),
@@ -454,6 +528,7 @@ impl Game {
             game.has_profile = true;
             game.current_slot = Some(slot);
             game.apply_profile(&profile);
+            game.restore_session(&profile);
             game.last_saved = serde_json::to_vec(&profile).unwrap_or_default();
         }
         game
@@ -523,6 +598,7 @@ impl Game {
         let pos = Vec2::new(self.player.pos.x, self.player.pos.z);
         let place = self.places.places.iter().copied()
             .filter(|place| place.building.is_some() && place.kind.is_enterable())
+            .filter(|place| place.building.map(|index| !self.world.building_is_destroyed(index)).unwrap_or(false))
             .min_by(|a, b| a.door.distance_squared(pos).partial_cmp(&b.door.distance_squared(pos)).unwrap_or(std::cmp::Ordering::Equal));
         let Some(place) = place else { return false };
         if place.door.distance(pos) > 3.4 { return false; }
@@ -563,9 +639,9 @@ impl Game {
     fn activate_cheat(&mut self, effect: CheatEffect) {
         effect.apply(&mut self.cheats);
         if effect == CheatEffect::AllWeapons {
-            self.player.owned = [true; 5];
-            self.player.magazine = [WEAPONS[0].capacity, 120, 240, 80, 180];
-            self.player.ammo = [0, 600, 1200, 400, 900];
+            self.player.owned = [true; WEAPON_SLOTS];
+            self.player.magazine = [WEAPONS[0].capacity, 120, 240, 80, 180, 8];
+            self.player.ammo = [0, 600, 1200, 400, 900, 80];
         }
         if effect == CheatEffect::InfiniteHealth {
             self.player.hp = self.player.hp.max(100.0);
@@ -588,8 +664,25 @@ impl Game {
             self.leave_interior();
             return;
         }
+        if interior.is_horror_house() && planar_distance(self.player.pos, interior.template.secret) < 2.2 {
+            let place_id = interior.place.id;
+            let reward = self.interior.as_mut().and_then(Interior::claim_reward);
+            if let Some(reward) = reward {
+                self.collected_secrets.insert(place_id, true);
+                self.player.money = self.player.money.saturating_add(reward);
+                self.stats.earned = self.stats.earned.saturating_add(reward);
+                self.sync_interior_state();
+                self.toast(&format!("Тайник особняка: +${}", money(reward)));
+                self.save_cd = 0.0;
+            } else {
+                self.toast("Тайник уже обыскан");
+            }
+            return;
+        }
         if interior.secret_available && !interior.secret_collected && planar_distance(self.player.pos, interior.template.secret) < 2.2 {
-            let effect = CheatEffect::ALL[interior.place.id % CheatEffect::ALL.len()];
+            let collected = self.collected_secrets.values().filter(|collected| **collected).count();
+            let effect = CheatEffect::ALL.into_iter().find(|candidate| !candidate.enabled(&self.cheats))
+                .unwrap_or(CheatEffect::ALL[collected % CheatEffect::ALL.len()]);
             let code = effect.code();
             let id = interior.place.id;
             self.collected_secrets.insert(id, true);
@@ -597,6 +690,28 @@ impl Game {
             self.activate_cheat(effect);
             self.toast(&format!("Найден код {} — {}", code, effect.name()));
             return;
+        }
+        if let Some(counter) = interior.template.counter {
+            if planar_distance(self.player.pos, counter) < 2.8 {
+                match interior.place.kind {
+                    PlaceKind::WeaponShop => { self.shop_sel = 0; self.mode = Mode::Shop(ShopKind::Weapons); }
+                    PlaceKind::ClothingShop => { self.shop_sel = 0; self.mode = Mode::Shop(ShopKind::Clothes); }
+                    PlaceKind::Restaurant => { self.shop_sel = 0; self.mode = Mode::Shop(ShopKind::Restaurant); }
+                    PlaceKind::CarDealership => { self.shop_sel = 0; self.mode = Mode::Shop(ShopKind::Dealership); }
+                    PlaceKind::NuclearSite => { self.shop_sel = 0; self.nuclear_target = None; self.mode = Mode::Shop(ShopKind::Nuclear); }
+                    PlaceKind::GroceryShop => {
+                        if self.player.money >= 25 {
+                            self.player.money -= 25;
+                            self.player.hp = (self.player.hp + 40.0).min(100.0);
+                            let eaten = self.player.eat(35.0);
+                            self.toast(&format!("Еда и вода: +{} сытости, +40 здоровья за $25", eaten as u32));
+                            self.save_cd = 0.0;
+                        } else { self.toast("Нужно $25"); }
+                    }
+                    _ => {}
+                }
+                return;
+            }
         }
         let npc = interior.npcs.iter().enumerate()
             .filter(|(_, npc)| !npc.dead && !npc.robbed)
@@ -616,23 +731,6 @@ impl Game {
                 return;
             }
         }
-        if let Some(counter) = interior.template.counter {
-            if planar_distance(self.player.pos, counter) < 2.8 {
-                match interior.place.kind {
-                    PlaceKind::WeaponShop => { self.shop_sel = 0; self.mode = Mode::Shop(ShopKind::Weapons); }
-                    PlaceKind::ClothingShop => { self.shop_sel = 0; self.mode = Mode::Shop(ShopKind::Clothes); }
-                    PlaceKind::GroceryShop => {
-                        if self.player.money >= 25 {
-                            self.player.money -= 25;
-                            self.player.hp = (self.player.hp + 40.0).min(100.0);
-                            self.toast("Еда и вода: +$40 здоровья за $25");
-                        } else { self.toast("Нужно $25"); }
-                    }
-                    _ => {}
-                }
-                return;
-            }
-        }
         self.toast("Рядом нет человека или предмета");
     }
 
@@ -640,10 +738,14 @@ impl Game {
         let interior = self.interior.as_ref()?;
         let key = short_key(&self.settings.bindings.label(Action::Interact));
         if planar_distance(self.player.pos, interior.exit) < 2.2 { return Some(format!("{key} — выйти из здания")); }
+        if interior.is_horror_house() && planar_distance(self.player.pos, interior.template.secret) < 2.2 {
+            return Some(format!("{key} — забрать $1000 из тайника"));
+        }
         if interior.secret_available && !interior.secret_collected && planar_distance(self.player.pos, interior.template.secret) < 2.2 {
             return Some(format!("{key} — забрать секретный чит-код"));
         }
-        if interior.npcs.iter().any(|npc| !npc.dead && !npc.robbed && planar_distance(self.player.pos, npc.pos) < 2.3) {
+        let at_counter = interior.template.counter.map(|p| planar_distance(self.player.pos, p) < 2.8).unwrap_or(false);
+        if !at_counter && interior.npcs.iter().any(|npc| !npc.dead && !npc.robbed && planar_distance(self.player.pos, npc.pos) < 2.3) {
             return Some(format!("{key} — ограбить человека"));
         }
         if interior.template.counter.map(|p| planar_distance(self.player.pos, p) < 2.8).unwrap_or(false) {
@@ -651,6 +753,9 @@ impl Game {
                 PlaceKind::GroceryShop => format!("{key} — купить еду за $25"),
                 PlaceKind::WeaponShop => format!("{key} — открыть оружейный магазин"),
                 PlaceKind::ClothingShop => format!("{key} — открыть магазин одежды"),
+                PlaceKind::Restaurant => format!("{key} — заказать еду"),
+                PlaceKind::CarDealership => format!("{key} — купить или продать автомобиль"),
+                PlaceKind::NuclearSite => format!("{key} — открыть ядерный терминал"),
                 _ => format!("{key} — взаимодействовать"),
             });
         }
@@ -660,12 +765,14 @@ impl Game {
     fn world_prompt(&self) -> Option<String> {
         if self.player.car.is_some() || self.interior.is_some() { return None; }
         let pos = Vec2::new(self.player.pos.x, self.player.pos.z);
-        let place = self.places.nearest(pos, |kind| matches!(kind, PlaceKind::BusStop | PlaceKind::Pool | PlaceKind::Amusement))?;
-        let distance = (pos - place.pos).length();
+        let place = self.places.nearest_access(pos, |kind| matches!(kind, PlaceKind::BusStop | PlaceKind::Pool | PlaceKind::Amusement))?;
+        let target = place.access_point();
+        let distance = (pos - target).length();
         if distance >= 6.0 { return None; }
         let key = short_key(&self.settings.bindings.label(Action::Interact));
         Some(match place.kind {
             PlaceKind::BusStop => format!("{key} — вызвать автобус и сесть · $12"),
+            PlaceKind::Pool if self.pool_admitted => format!("{key} — билет уже куплен · пройти в бассейн"),
             PlaceKind::Pool => format!("{key} — купить билет в бассейн · $15"),
             PlaceKind::Amusement => format!("{key} — прокатиться на колесе обозрения · $20"),
             _ => String::new(),
@@ -677,6 +784,7 @@ impl Game {
     }
 
     fn update_interior(&mut self, dt: f32, input: &Input) {
+        self.player.update_needs(dt, false, false);
         self.cam_yaw = wrap_angle(self.cam_yaw - input.dx * self.settings.sens);
         self.cam_pitch = (self.cam_pitch - input.dy * self.settings.sens).clamp(-0.85, 0.55);
         self.player.update_weapon(dt);
@@ -694,8 +802,10 @@ impl Game {
         let speed = if self.action_down(input, Action::Sprint) { 6.7 } else { 4.1 };
         self.player.vel = direction * speed;
         let previous = self.player.pos;
-        self.player.pos += self.player.vel * dt;
-        if let Some(interior) = &self.interior { interior.collide(&mut self.player.pos, 0.38); }
+        let delta = self.player.vel * dt;
+        if let Some(interior) = self.interior.as_mut() {
+            interior.move_circle(&mut self.player.pos, delta, 0.36);
+        }
         let moved = Vec3::new(self.player.pos.x - previous.x, 0.0, self.player.pos.z - previous.z).length();
         self.player.gait_phase = peds::advance_gait(self.player.gait_phase, moved, self.player.vel.length());
         self.update_footsteps(dt, moved, self.action_down(input, Action::Sprint));
@@ -703,9 +813,24 @@ impl Game {
             self.player.yaw = wrap_angle(self.player.yaw + wrap_angle(self.cam_yaw - self.player.yaw) * (dt * 12.0).min(1.0));
         }
         self.handle_shoot(input);
-        if let Some(interior) = &mut self.interior {
+        self.horror_cd = (self.horror_cd - dt).max(0.0);
+        let horror_hit = if let Some(interior) = self.interior.as_mut() {
+            interior.update_horror(dt, self.player.pos);
+            let hit = interior.is_horror_house() && self.horror_cd <= 0.0
+                && interior.stalker.and_then(|index| interior.npcs.get(index))
+                    .map(|stalker| !stalker.dead && stalker.pos.distance(self.player.pos) < 1.15)
+                    .unwrap_or(false);
             for npc in &mut interior.npcs {
                 if npc.dead { npc.death_time += dt; }
+            }
+            hit
+        } else {
+            false
+        };
+        if horror_hit {
+            self.horror_cd = 0.8;
+            if self.damage_player(22.0) {
+                self.player.shake = 0.9;
             }
         }
         if self.cheats.infinite_health { self.player.hp = 100.0; }
@@ -724,11 +849,19 @@ impl Game {
         self.player.owned = profile.weapon_owned;
         self.player.magazine = profile.mag;
         self.player.ammo = profile.reserve;
+        self.player.hunger = if profile.hunger.is_finite() { profile.hunger.clamp(0.0, 100.0) } else { 100.0 };
+        self.player.breath = if profile.breath.is_finite() { profile.breath.clamp(0.0, 100.0) } else { 100.0 };
+        self.owned_cars = profile.owned_cars.iter().copied().filter(|id| shops::car_deal(*id).is_some()).collect();
+        self.player_car_deal = profile.player_car_deal.filter(|id| self.owned_cars.contains(id));
         self.wardrobe = profile.wardrobe.clone();
         self.player_name = if profile.player_name.trim().is_empty() { "ИГРОК".to_owned() } else { profile.player_name.chars().take(24).collect() };
         self.collected_secrets = profile.collected_secrets.clone();
         self.interior_states = profile.interior_states.clone();
         self.cheats = profile.cheats;
+        self.pool_admitted = profile.pool_admitted;
+        for car in &mut self.cars {
+            car.flying = self.cheats.flying_cars;
+        }
         self.settings = Settings {
             preset: profile.settings.preset.min(3),
             renderscale: if profile.settings.renderscale.is_finite() { profile.settings.renderscale.clamp(0.4, 1.0) } else { 0.85 },
@@ -742,6 +875,15 @@ impl Game {
         self.stats.missions = profile.levels.get("jobs_completed").copied().unwrap_or(0);
         self.stats.failed = profile.levels.get("jobs_failed").copied().unwrap_or(0);
         self.stats.earned = profile.levels.get("earned").copied().unwrap_or(0);
+        self.stats.jacked = profile.levels.get("jacked").copied().unwrap_or(0);
+        self.stats.killed_peds = profile.levels.get("killed_peds").copied().unwrap_or(0);
+        self.stats.killed_cops = profile.levels.get("killed_cops").copied().unwrap_or(0);
+        self.stats.distance = profile.levels.get("distance_meters").copied().unwrap_or(0) as f32;
+        self.stats.play_time = if profile.play_time.is_finite() && profile.play_time > 0.0 {
+            profile.play_time
+        } else {
+            profile.levels.get("play_time_seconds").copied().unwrap_or(0) as f32
+        };
         if let Some(audio) = &mut self.audio {
             if let Some(station) = profile.radio_station {
                 audio.select_station(station);
@@ -760,18 +902,32 @@ impl Game {
             reserve: self.player.ammo,
             wardrobe: self.wardrobe.clone(),
             radio_station: self.audio.as_ref().and_then(AudioMixer::station),
+            pool_admitted: self.pool_admitted,
             levels: std::collections::BTreeMap::from([
                 ("jobs_completed".to_owned(), self.stats.missions),
                 ("jobs_failed".to_owned(), self.stats.failed),
                 ("earned".to_owned(), self.stats.earned),
+                ("jacked".to_owned(), self.stats.jacked),
+                ("killed_peds".to_owned(), self.stats.killed_peds),
+                ("killed_cops".to_owned(), self.stats.killed_cops),
+                ("distance_meters".to_owned(), self.stats.distance.max(0.0) as u32),
                 ("play_time_seconds".to_owned(), (self.stats.play_time.max(0.0) as u32).min(4_000_000_000)),
             ]),
             settings: self.saved_settings(),
             player_name: self.player_name.clone(),
             health: if self.player.hp.is_finite() { self.player.hp.clamp(0.0, 100.0) } else { 100.0 },
             armor: if self.player.armor.is_finite() { self.player.armor.clamp(0.0, 100.0) } else { 0.0 },
+            hunger: if self.player.hunger.is_finite() { self.player.hunger.clamp(0.0, 100.0) } else { 100.0 },
+            breath: if self.player.breath.is_finite() { self.player.breath.clamp(0.0, 100.0) } else { 100.0 },
+            play_time: self.stats.play_time.max(0.0),
+            owned_cars: self.owned_cars.clone(),
+            player_car_deal: self.player.car.and_then(|index| self.cars.get(index)).and_then(|car| car.deal_id),
+            destroyed_buildings: self.world.destroyed_buildings().collect(),
             position: if self.interior.is_some() && self.interior_return != Vec3::ZERO { self.interior_return } else { self.player.pos }.to_array(),
             yaw: self.player.yaw,
+            interior_place: self.interior.as_ref().map(|interior| interior.place.id),
+            interior_position: self.interior.as_ref().map(|_| self.player.pos.to_array()).unwrap_or([0.0; 3]),
+            saved_job: self.jobs.snapshot(),
             wanted: self.player.wanted.snapshot(),
             cheats: self.cheats,
             collected_secrets: self.collected_secrets.clone(),
@@ -847,9 +1003,11 @@ impl Game {
         let mut profile = Profile::default();
         profile.settings = self.saved_settings();
         profile.player_name = self.player_name.clone();
-        profile.wardrobe = self.wardrobe.clone();
         self.current_slot = Some(slot);
         self.profile_enabled = true;
+        self.interior = None;
+        self.interior_return = Vec3::ZERO;
+        self.interior_states.clear();
         self.apply_profile(&profile);
         self.start_new();
         self.save_profile();
@@ -873,20 +1031,130 @@ impl Game {
     }
 
     fn restore_session(&mut self, profile: &Profile) {
-        let position = Vec3::from_array(profile.position);
-        if position.is_finite() {
-            self.player.pos = Vec3::new(
-                position.x.clamp(-world::HALF + 1.0, world::HALF - 1.0),
-                self.world.ground_height(position.x, position.z) + 0.02,
-                position.z.clamp(-world::HALF + 1.0, world::HALF - 1.0),
-            );
+        self.world.restore_destroyed_buildings(&profile.destroyed_buildings);
+        self.interior = None;
+        self.interior_return = Vec3::ZERO;
+        if let Some(place_id) = profile.interior_place {
+            if let Some(place) = self.places.get(place_id).filter(|place| {
+                place.kind.is_enterable()
+                    && place.building.map(|index| !self.world.building_is_destroyed(index)).unwrap_or(false)
+            }) {
+                let states = self.interior_states.get(&place.id).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some(interior) = self.interior_catalog.enter(place, &self.collected_secrets, states) {
+                    self.interior_return = Vec3::new(place.door.x, self.world.ground_height(place.door.x, place.door.y), place.door.y + 3.0);
+                    let mut restored = Vec3::from_array(profile.interior_position);
+                    if !restored.is_finite() { restored = interior.spawn_position(); }
+                    interior.collide(&mut restored, 0.36);
+                    self.player.pos = restored;
+                    self.interior = Some(interior);
+                }
+            }
+        }
+        if self.interior.is_none() {
+            let position = Vec3::from_array(profile.position);
+            if position.is_finite() {
+                let mut restored = Vec3::new(position.x, position.y.max(0.0), position.z);
+                self.world.clamp_point(&mut restored);
+                restored.y = self.world.ground_height(restored.x, restored.z) + 0.02;
+                self.player.pos = restored;
+            }
+        }
+        let owned_cars = self.owned_cars.clone();
+        for (index, id) in owned_cars.iter().copied().enumerate() {
+            let Some(deal) = shops::car_deal(id) else { continue };
+            let offset = Vec3::new((index % 4) as f32 * 5.0 - 8.0, 0.0, (index / 4) as f32 * 7.0 + 8.0);
+            let mut pos = self.world.garage + offset;
+            self.world.collide_circle(&mut pos, 1.7);
+            pos.y = self.world.ground_height(pos.x, pos.z);
+            let mut car = Car::new(deal.kind, pos, FRAC_PI_2, car::hex_color(if id == 0 { 0xd8b21c } else { 0x8b98a8 }));
+            car.deal_id = Some(id);
+            car.driver = Driver::None;
+            self.add_car(car);
+        }
+        if self.interior.is_none() {
+            if let Some(deal_id) = self.player_car_deal {
+                if let Some(index) = self.cars.iter().position(|car| car.alive && car.deal_id == Some(deal_id)) {
+                    self.player.car = Some(index);
+                    if let Some(car) = self.cars.get_mut(index) {
+                        car.driver = Driver::Player;
+                        car.wanted_car = false;
+                    }
+                    self.player.pos = self.cars[index].pos + Vec3::Y * 0.6;
+                }
+            }
         }
         self.player.hp = if profile.health.is_finite() { profile.health.clamp(1.0, 100.0) } else { 100.0 };
         self.player.armor = if profile.armor.is_finite() { profile.armor.clamp(0.0, 100.0) } else { 0.0 };
         self.player.yaw = if profile.yaw.is_finite() { profile.yaw } else { 0.0 };
         self.player.wanted.restore(profile.wanted);
-        self.cam.eye = self.player.pos + Vec3::new(0.0, 4.0, 8.0);
-        self.cam.target = self.player.pos;
+        self.restore_saved_job(profile.saved_job.clone());
+        if self.player.car.is_none()
+            && self.interior.is_none()
+            && !self.pool_admitted
+            && self.world.water_at(self.player.pos.xz()) == Some(world::WaterKind::Pool)
+        {
+            if let Some(entry) = self.pool_entry_position() {
+                self.player.pos = entry;
+                self.player.vel = Vec3::ZERO;
+                self.player.vy = 0.0;
+                self.player.swimming = false;
+                self.player.on_ground = true;
+                self.toast("Для входа в бассейн нужен билет · $15");
+            }
+        }
+        self.last_seen = self.player.pos;
+        self.cam.eye = self.player.pos + Vec3::new(0.0, 1.6, 0.0);
+        self.cam.target = self.cam.eye + Vec3::new(self.player.yaw.sin(), 0.0, self.player.yaw.cos());
+    }
+
+    fn restore_saved_job(&mut self, mut saved: Option<SavedJob>) {
+        if let Some(job) = saved.as_mut() {
+            let kind = match job.kind {
+                JobKind::Taxi => Some(KIND_SEDAN),
+                JobKind::Police => Some(KIND_POLICE),
+                JobKind::Paramedic => Some(KIND_VAN),
+                JobKind::Courier | JobKind::Transfer => None,
+            };
+            if let Some(kind) = kind {
+                if let Some(index) = self.spawn_job_vehicle(kind, self.jobs.site(job.kind)) {
+                    self.jobs_car = Some(index);
+                    self.player.car = Some(index);
+                    if let Some(car) = self.cars.get_mut(index) {
+                        car.driver = Driver::Player;
+                        car.wanted_car = false;
+                        car.cops_out = false;
+                    }
+                    let replacement = self.car_id(index);
+                    match &mut job.state {
+                        SavedJobState::Taxi { car: slot, .. }
+                        | SavedJobState::Police { car: slot, .. }
+                        | SavedJobState::Paramedic { car: slot, .. } => {
+                            if let Some(replacement) = replacement {
+                                *slot = replacement;
+                            }
+                        }
+                        SavedJobState::Courier { .. } | SavedJobState::Transfer { .. } => {}
+                    }
+                }
+            }
+        }
+        if let Some(old) = self.jobs.restore(saved) {
+            self.release_job_car(old);
+        }
+    }
+
+    fn spawn_job_vehicle(&mut self, kind: usize, base: Vec3) -> Option<usize> {
+        for radius in [0.0, 5.0, -5.0, 10.0, -10.0] {
+            let mut pos = base + Vec3::new(radius, 0.0, 5.0);
+            if self.world.collide_circle(&mut pos, 1.7).is_some() { continue; }
+            pos.y = self.world.ground_height(pos.x, pos.z);
+            if self.cars.iter().filter(|car| car.alive).all(|car| car.pos.distance(pos) > 4.0) {
+                let mut car = Car::new(kind, pos, PI * 0.5, car::hex_color(if kind == KIND_POLICE { 0x141821 } else { 0xd8dde5 }));
+                car.driver = Driver::None;
+                return Some(self.add_car(car));
+            }
+        }
+        None
     }
 
     fn quit_game(&mut self) {
@@ -903,10 +1171,47 @@ impl Game {
         }
     }
 
+    fn reset_runtime_session(&mut self) {
+        self.cars = self.base_cars.clone();
+        self.peds = self.base_peds.clone();
+        self.player = Player::new(self.world.start + Vec3::new(0.0, 0.0, -6.0));
+        self.jobs = JobBoard::new(&self.world);
+        self.jobs_car = None;
+        self.owned_cars.clear();
+        self.player_car_deal = None;
+        self.interior = None;
+        self.interior_return = Vec3::ZERO;
+        self.interior_states.clear();
+        self.collected_secrets.clear();
+        self.cheats = CheatState::default();
+        self.pool_admitted = false;
+        self.police.clear();
+        self.cop_ids.clear();
+        self.bullets.clear();
+        self.rockets.clear();
+        self.grenades.clear();
+        self.active_bus = None;
+        self.bus_destination = None;
+        self.vehicle_entry = None;
+        self.nuclear_target = None;
+        self.headlights = true;
+        self.manual_siren = false;
+        self.horror_cd = 0.0;
+        self.cop_spawn_cd = 4.0;
+        self.traffic_cd = 2.0;
+        self.last_seen = self.player.pos;
+        for pickup in &mut self.pickups {
+            pickup.cd = 0.0;
+        }
+    }
+
     pub fn start_new(&mut self) {
+        self.world.reset_destroyed_buildings();
         self.sync_interior_state();
         let profile = self.profile();
-        self.detach_player_car();
+        self.reset_runtime_session();
+        self.world.restore_destroyed_buildings(&profile.destroyed_buildings);
+        self.stats = Stats::default();
         self.started = true;
         self.interior = None;
         self.interior_return = Vec3::ZERO;
@@ -929,11 +1234,11 @@ impl Game {
         self.map.clear_route();
         self.cam_yaw = 0.0;
         self.cam_pitch = -0.06;
-        self.stats = Stats::default();
         self.minutes = 17.0 * 60.0 + 42.0;
         self.day = 3;
         self.weather = 0;
         self.bullets.clear();
+        self.rockets.clear();
         self.grenades.clear();
         self.police.clear();
         self.cop_ids.clear();
@@ -948,6 +1253,12 @@ impl Game {
         }
         self.cam.eye = self.player.pos + Vec3::new(0.0, 24.0, 26.0);
         self.cam.target = self.player.pos;
+        if let Some(home) = self.places.home(&self.world) {
+            self.player.pos = Vec3::new(home.door.x, self.world.ground_height(home.door.x, home.door.y), home.door.y + 3.0);
+            let _ = self.enter_building();
+            self.cam.eye = self.player.pos + Vec3::Y * 1.6;
+            self.cam.target = self.cam.eye + Vec3::NEG_Z;
+        }
         self.toast(&format!("Добро пожаловать в {}", self.city));
     }
 
@@ -985,6 +1296,7 @@ impl Game {
         }
         self.cop_ids.clear();
         self.bullets.clear();
+        self.rockets.clear();
         self.mode = Mode::Play;
         self.cam.eye = self.player.pos + Vec3::new(0.0, 4.0, 8.0);
         self.toast("Счёт за лечение: $100");
@@ -1077,6 +1389,8 @@ impl Game {
             },
             Mode::Character => match code {
                 KeyCode::Backspace => { self.name_edit.pop(); }
+                KeyCode::ArrowLeft | KeyCode::KeyA => self.cycle_hair(-1),
+                KeyCode::ArrowRight | KeyCode::KeyD => self.cycle_hair(1),
                 KeyCode::Enter | KeyCode::NumpadEnter => self.finish_name(),
                 KeyCode::Escape => self.mode = self.overlay_from,
                 _ => {}
@@ -1087,9 +1401,6 @@ impl Game {
                 KeyCode::Escape => self.mode = self.overlay_from,
                 _ => {}
             },
-            Mode::Guide => {
-                if matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::NumpadEnter) { self.mode = self.overlay_from; }
-            }
             Mode::Dead => match code {
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => self.respawn(),
                 KeyCode::Escape => self.mode = Mode::Menu,
@@ -1122,8 +1433,8 @@ impl Game {
                         }
                     }
                     KeyCode::Digit1 => { self.player.select_weapon(0); }
-                    KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5 => {
-                        let slot = match code { KeyCode::Digit2 => 1, KeyCode::Digit3 => 2, KeyCode::Digit4 => 3, _ => 4 };
+                    KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 | KeyCode::Digit5 | KeyCode::Digit6 => {
+                        let slot = match code { KeyCode::Digit2 => 1, KeyCode::Digit3 => 2, KeyCode::Digit4 => 3, KeyCode::Digit5 => 4, _ => 5 };
                         if !self.player.select_weapon(slot) { self.toast("Это оружие ещё не куплено"); }
                     }
                     _ if code == bindings.key(Action::RadioNext) => self.cycle_radio(1),
@@ -1158,11 +1469,11 @@ impl Game {
             Mode::Shop(_) => match code {
                 KeyCode::Escape => self.mode = Mode::Play,
                 KeyCode::ArrowUp | KeyCode::KeyW => {
-                    let count = if matches!(self.mode, Mode::Shop(ShopKind::Weapons)) { WEAPONS_CATALOG.len() } else { shops::CLOTHES_CATALOG.len() };
+                    let count = self.shop_item_count();
                     self.shop_sel = (self.shop_sel + count - 1) % count;
                 }
                 KeyCode::ArrowDown | KeyCode::KeyS => {
-                    let count = if matches!(self.mode, Mode::Shop(ShopKind::Weapons)) { WEAPONS_CATALOG.len() } else { shops::CLOTHES_CATALOG.len() };
+                    let count = self.shop_item_count();
                     self.shop_sel = (self.shop_sel + 1) % count;
                 }
                 KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Space => self.buy_selected(),
@@ -1200,11 +1511,9 @@ impl Game {
                     self.player.select_weapon(slot);
                 }
             }
-            Mode::Shop(ShopKind::Weapons) => {
-                self.shop_sel = if up { (self.shop_sel + WEAPONS_CATALOG.len() - 1) % WEAPONS_CATALOG.len() } else { (self.shop_sel + 1) % WEAPONS_CATALOG.len() };
-            }
-            Mode::Shop(ShopKind::Clothes) => {
-                self.shop_sel = if up { (self.shop_sel + shops::CLOTHES_CATALOG.len() - 1) % shops::CLOTHES_CATALOG.len() } else { (self.shop_sel + 1) % shops::CLOTHES_CATALOG.len() };
+            Mode::Shop(_) => {
+                let count = self.shop_item_count();
+                self.shop_sel = if up { (self.shop_sel + count - 1) % count } else { (self.shop_sel + 1) % count };
             }
             _ => {}
         }
@@ -1246,7 +1555,13 @@ impl Game {
                     self.menu_sel = 1;
                 }
                 6 | 7 => self.shop_sel = idx,
-                8 => self.buy_selected(),
+                8 => {
+                    if matches!(self.mode, Mode::Shop(ShopKind::Nuclear)) {
+                        if let Some(target) = self.nuclear_target { self.launch_nuclear(target); } else { self.buy_selected(); }
+                    } else {
+                        self.buy_selected();
+                    }
+                }
                 11 => {
                     if let Some(action) = Action::ALL.get(idx).copied() { self.rebinding = Some(action); }
                 }
@@ -1270,13 +1585,10 @@ impl Game {
                     if idx == 0 { self.submit_cheat(); } else { self.mode = self.overlay_from; }
                 }
                 17 => { self.skin_sel = idx.min(4); self.select_skin(); }
-                18 => {
-                    if idx == 0 { self.launch_guide(); } else { self.mode = self.overlay_from; }
-                }
+                18 => { self.hair_sel = idx.min(3); self.select_hair(); }
                 9 => self.mode = Mode::Play,
                 10 => {
-                    let kinds = [PlaceKind::WeaponShop, PlaceKind::ClothingShop, PlaceKind::GroceryShop, PlaceKind::BusStop];
-                    if let Some(kind) = kinds.get(idx).copied() {
+                    if let Some((kind, _)) = MAP_DESTINATIONS.get(idx).copied() {
                         if let Some(place) = self.places.nearest(Vec2::new(self.player.pos.x, self.player.pos.z), |candidate| candidate == kind) {
                             self.navigate_to(place);
                         }
@@ -1344,6 +1656,22 @@ impl Game {
         self.save_cd = 0.0;
     }
 
+    fn cycle_hair(&mut self, direction: i32) {
+        self.hair_sel = (self.hair_sel + 3 + direction as usize) % 4;
+        self.select_hair();
+    }
+
+    fn select_hair(&mut self) {
+        const COLORS: [[f32; 4]; 4] = [
+            [0.08, 0.055, 0.035, 1.0],
+            [0.42, 0.25, 0.10, 1.0],
+            [0.72, 0.64, 0.42, 1.0],
+            [0.55, 0.08, 0.16, 1.0],
+        ];
+        self.wardrobe.set_hair(self.hair_sel as u8, COLORS[self.hair_sel.min(3)]);
+        self.save_cd = 0.0;
+    }
+
     fn activate_menu(&mut self) {
         match self.menu_sel {
             0 => self.open_slots(true),
@@ -1365,6 +1693,7 @@ impl Game {
             5 => {
                 self.name_edit = self.player_name.clone();
                 self.skin_sel = shops::CLOTHES_CATALOG.iter().position(|offer| offer.item == self.wardrobe.equipped().skin).unwrap_or(14).saturating_sub(13).min(4);
+                self.hair_sel = self.wardrobe.equipped().hair_style as usize;
                 self.overlay_from = Mode::Menu;
                 self.mode = Mode::Character;
             }
@@ -1373,11 +1702,7 @@ impl Game {
                 self.overlay_from = Mode::Menu;
                 self.mode = Mode::Cheats;
             }
-            7 => {
-                self.overlay_from = Mode::Menu;
-                self.mode = Mode::Guide;
-            }
-            8 => self.quit_game(),
+            7 => self.quit_game(),
             _ => {}
         }
     }
@@ -1495,6 +1820,9 @@ impl Game {
         }
         self.weather = if self.time < 70.0 { 0 } else { ((self.time / 150.0) as usize + 1) % 4 };
         self.fx.update(dt, &self.world);
+        for car in &mut self.cars {
+            if car.alive { car.update_doors(dt); }
+        }
         self.pointer = input.pointer;
         self.smoke_cd -= dt;
 
@@ -1514,7 +1842,7 @@ impl Game {
         let speed = self.player.car.and_then(|i| self.cars.get(i)).map_or_else(|| self.player.vel.length(), |c| c.vel.length());
         let siren = if self.player.car.is_some() && (self.manual_siren || self.player.wanted.stars() > 0) { 0.7 } else { 0.0 };
         if let Some(audio) = &mut self.audio {
-            audio.set_menu(matches!(self.mode, Mode::Menu | Mode::Pause | Mode::Settings | Mode::Controls | Mode::Map | Mode::Shop(_) | Mode::Wanted | Mode::Slots | Mode::Character | Mode::Cheats | Mode::Guide | Mode::ConfirmSlot));
+            audio.set_menu(matches!(self.mode, Mode::Menu | Mode::Pause | Mode::Settings | Mode::Controls | Mode::Map | Mode::Shop(_) | Mode::Wanted | Mode::Slots | Mode::Character | Mode::Cheats | Mode::ConfirmSlot));
             audio.update(dt, self.player.car.is_some(), !matches!(self.mode, Mode::Play | Mode::Intro), speed, siren, self.settings.volumes);
         }
         self.player.shake = (self.player.shake - dt * 1.8).max(0.0);
@@ -1559,37 +1887,41 @@ impl Game {
             self.drive_car(dt, input, ci);
         } else {
             self.walk(dt, input);
+            if !self.pool_admitted && self.world.water_at(self.player.pos.xz()) == Some(world::WaterKind::Pool) {
+                self.player.pos = previous_pos;
+                self.player.vel = Vec3::ZERO;
+                self.player.vy = 0.0;
+                self.player.swimming = false;
+                self.player.on_ground = true;
+                if self.toast_t <= 0.0 {
+                    self.toast("Для входа в бассейн купите билет у кассы · $15");
+                }
+            }
         }
         self.handle_shoot(input);
+        let in_water = self.world.in_water(self.player.pos);
+        self.player.update_needs(dt, false, in_water);
         let moved = Vec3::new(self.player.pos.x - previous_pos.x, 0.0, self.player.pos.z - previous_pos.z).length();
         self.player.gait_phase = peds::advance_gait(self.player.gait_phase, moved, self.player.vel.length());
         if self.player.car.is_none() { self.update_footsteps(dt, moved, self.action_down(input, Action::Sprint)); }
 
         let pp = self.player.pos;
         let police_target = if self.player.wanted.searching() { self.last_seen } else { pp };
-        {
-            let world = &self.world;
-            for c in &mut self.cars {
-                if !c.alive {
-                    continue;
-                }
-                match c.driver {
-                    Driver::Traffic => c.ai_drive(dt, world, None),
-                    Driver::Cop if !c.cops_out => c.ai_drive(dt, world, Some(police_target)),
-                    _ => {}
-                }
-            }
-        }
+        car::update_ai_cars(&mut self.cars, dt, &mut self.world, self.time, &self.peds, Some(police_target));
         if let Some(index) = self.active_bus {
             if self.player.car != Some(index) { self.update_bus_car(dt, index); }
         }
         self.car_collisions();
         self.update_bullets(dt);
+        self.update_rockets(dt);
         self.update_grenades(dt);
         self.update_police(dt);
         self.update_peds(dt);
         self.update_pickups(dt);
         self.update_jobs(dt);
+        if self.alarm > 0.0 {
+            self.jobs.raise_alarm(self.player.pos);
+        }
         self.update_wanted(dt);
         self.maintain_traffic(dt);
         self.update_burn(dt);
@@ -1651,18 +1983,28 @@ impl Game {
     fn update_vehicle_entry(&mut self, dt: f32) {
         let Some(mut entry) = self.vehicle_entry.take() else { return };
         entry.time = (entry.time + dt / 0.85).min(1.0);
-        let Some(car) = self.cars.get(entry.car) else { self.vehicle_entry = None; return };
+        let Some(car) = self.cars.get_mut(entry.car) else { self.vehicle_entry = None; return };
         if !car.alive {
             self.vehicle_entry = None;
             return;
         }
         let right = Vec3::new(car.yaw.cos(), 0.0, -car.yaw.sin());
-        let door = car.pos - car.forward() * car.spec().len * 0.18 + right * (car.spec().width * 0.5 + 0.35) + Vec3::Y * 0.55;
+        let side = car.door_side(entry.from);
+        car.open_door(side, true);
+        let door = car.pos - car.forward() * car.spec().len * 0.18 + right * (side.sign() * (car.spec().width * 0.5 + 0.35)) + Vec3::Y * 0.55;
         let seat = car.pos + Vec3::Y * 0.62;
         let smooth = entry.time * entry.time * (3.0 - 2.0 * entry.time);
-        self.player.pos = entry.from.lerp(door, (smooth * 1.7).min(1.0));
-        if smooth > 0.58 {
-            self.player.pos = door.lerp(seat, ((smooth - 0.58) / 0.42).clamp(0.0, 1.0));
+        if entry.exiting {
+            self.player.pos = seat.lerp(door, (smooth * 1.6).min(1.0));
+            if smooth > 0.62 {
+                let outside = door + right * side.sign() * 0.9;
+                self.player.pos = door.lerp(outside, ((smooth - 0.62) / 0.38).clamp(0.0, 1.0));
+            }
+        } else {
+            self.player.pos = entry.from.lerp(door, (smooth * 1.7).min(1.0));
+            if smooth > 0.58 {
+                self.player.pos = door.lerp(seat, ((smooth - 0.58) / 0.42).clamp(0.0, 1.0));
+            }
         }
         self.player.yaw = car.yaw;
         self.player.vel = Vec3::ZERO;
@@ -1671,8 +2013,16 @@ impl Game {
         self.cam.target = self.player.pos + Vec3::Y * 0.9;
         self.cam.fov = 55.0;
         if entry.time >= 1.0 {
-            self.player.car = Some(entry.car);
-            self.player.pos = seat;
+            car.open_door(side, false);
+            if entry.exiting {
+                let mut outside = car.pos + right * side.sign() * (car.spec().width * 0.5 + 1.1);
+                self.world.collide_circle(&mut outside, 0.4);
+                outside.y = self.world.ground_height(outside.x, outside.z);
+                self.player.pos = outside;
+            } else {
+                self.player.car = Some(entry.car);
+                self.player.pos = seat;
+            }
             self.vehicle_entry = None;
         } else {
             self.vehicle_entry = Some(entry);
@@ -1692,8 +2042,9 @@ impl Game {
             dir,
             sprint: self.action_down(input, Action::Sprint),
             jump: self.action_down(input, Action::Jump),
+            descend: self.action_down(input, Action::FlyDown),
         };
-        self.player.update_foot(dt, &self.world, &mv, &self.cars);
+        self.player.update_foot(dt, &mut self.world, &mv, &self.cars);
         if dir.length_squared() > 0.01 {
             self.player.yaw = wrap_angle(self.player.yaw + wrap_angle(self.cam_yaw - self.player.yaw) * (dt * 10.0).min(1.0));
         }
@@ -1716,7 +2067,7 @@ impl Game {
         let hb = self.action_down(input, Action::Handbrake);
         let rise = self.action_down(input, Action::Jump) as i32 as f32 - self.action_down(input, Action::FlyDown) as i32 as f32;
         {
-            let world = &self.world;
+            let world = &mut self.world;
             let car = &mut self.cars[ci];
             if car.flying {
                 car.drive_flying(dt, throttle, steer, rise, world);
@@ -1778,10 +2129,16 @@ impl Game {
         let origin = self.cam.eye;
         let base = (self.cam.target - self.cam.eye).normalize_or_zero();
         let sp = spec.spread * if self.player.aiming { 0.45 } else { 1.0 };
-        for _ in 0..spec.pellets {
+        if wi == W_RPG && self.interior.is_none() {
             let jitter = Vec3::new(self.rng.range(-sp, sp), self.rng.range(-sp, sp), self.rng.range(-sp, sp));
-            let dir = (base + jitter).normalize_or_zero();
-            self.shoot_hitscan(origin, dir, spec.range, spec.dmg);
+            let direction = (base + jitter).normalize_or_zero();
+            self.rockets.push(Rocket { pos: origin + base * 0.7, vel: direction * 62.0, life: spec.range / 62.0 });
+        } else {
+            for _ in 0..spec.pellets {
+                let jitter = Vec3::new(self.rng.range(-sp, sp), self.rng.range(-sp, sp), self.rng.range(-sp, sp));
+                let dir = (base + jitter).normalize_or_zero();
+                self.shoot_hitscan(origin, dir, spec.range, spec.dmg);
+            }
         }
         let hand = self.player.pos + Vec3::Y * 1.35 + base * 0.55 + Vec3::new(self.cam_yaw.cos(), 0.0, -self.cam_yaw.sin()) * 0.18;
         self.fx.muzzle(hand, base);
@@ -2007,22 +2364,21 @@ impl Game {
                 self.toast("Слишком быстро — притормозите");
                 return;
             }
-            let right = Vec3::new(car.yaw.cos(), 0.0, -car.yaw.sin());
-            let mut pos = car.pos + right * 2.2;
-            self.world.collide_circle(&mut pos, 0.4);
-            let gh = self.world.ground_height(pos.x, pos.z);
-            self.player.pos = Vec3::new(pos.x, gh, pos.z);
-            self.player.vel = Vec3::ZERO;
+            let side = car.door_side(self.cam.eye);
+            let from = car.pos + Vec3::Y * 0.62;
             self.player.car = None;
-            let c = &mut self.cars[ci];
-            c.driver = if c.wanted_car { Driver::Traffic } else { Driver::None };
-            c.steer = 0.0;
+            self.player.vel = Vec3::ZERO;
+            self.cars[ci].driver = if self.cars[ci].wanted_car { Driver::Traffic } else { Driver::None };
+            self.cars[ci].steer = 0.0;
+            self.cars[ci].open_door(side, true);
+            self.vehicle_entry = Some(VehicleEntry { car: ci, time: 0.0, from, exiting: true });
+            if let Some(audio) = &self.audio { audio.play(Effect::Door); }
             return;
         }
         let ppos = self.player.pos;
         let mut best: Option<(usize, f32)> = None;
         for (i, c) in self.cars.iter().enumerate() {
-            if !c.alive || c.wrecked || c.driver == Driver::Player || c.driver == Driver::Bus {
+            if !c.alive || c.wrecked || c.vel.length() > 12.0 || c.driver == Driver::Player || c.driver == Driver::Bus {
                 continue;
             }
             let d = Vec3::new(c.pos.x - ppos.x, 0.0, c.pos.z - ppos.z).length();
@@ -2038,7 +2394,7 @@ impl Game {
                     && game::combat_ai::has_sight(&self.world, o.pos + Vec3::Y * 1.55, self.player.eye(), 45.0));
             self.cars[i].driver = Driver::Player;
             self.cars[i].ai.brake_for = 0.0;
-            self.vehicle_entry = Some(VehicleEntry { car: i, time: 0.0, from: self.player.pos });
+            self.vehicle_entry = Some(VehicleEntry { car: i, time: 0.0, from: self.player.pos, exiting: false });
             if let Some(audio) = &self.audio { audio.play(Effect::Door); }
             self.cam_pitch = -0.05;
             if was == Driver::Cop {
@@ -2137,7 +2493,7 @@ impl Game {
             self.cars[index].bus_target += 1;
         }
         let target = self.cars[index].bus_route.get(self.cars[index].bus_target).copied().unwrap_or(target);
-        self.cars[index].ai_drive(dt, &self.world, Some(target));
+        self.cars[index].ai_drive(dt, &mut self.world, Some(target));
         if self.cars[index].bus_target >= self.cars[index].bus_route.len().saturating_sub(1)
             && Vec3::new(target.x - self.cars[index].pos.x, 0.0, target.z - self.cars[index].pos.z).length() < 8.0 {
             self.finish_bus_route(index);
@@ -2172,16 +2528,37 @@ impl Game {
         self.toast(&format!("Прибыли: {}", name));
     }
 
+    fn pool_entry_position(&self) -> Option<Vec3> {
+        let zone = self.world.water.iter().find(|zone| zone.kind == world::WaterKind::Pool)?;
+        let mut pos = Vec3::new(
+            (zone.bb.min.x + zone.bb.max.x) * 0.5,
+            0.0,
+            zone.bb.min.y - 2.0,
+        );
+        self.world.collide_circle(&mut pos, 0.36);
+        pos.y = self.world.ground_height(pos.x, pos.z) + 0.02;
+        Some(pos)
+    }
+
     fn use_ticket_attraction(&mut self, place: Place) {
         let price = if place.kind == PlaceKind::Pool { 15 } else { 20 };
+        if place.kind == PlaceKind::Pool && self.pool_admitted {
+            self.toast("Билет в бассейн уже куплен");
+            return;
+        }
         if self.player.money < price {
             self.toast(&format!("Нужно ${}", price));
             return;
         }
         self.player.money -= price;
         if place.kind == PlaceKind::Pool {
-            self.player.pos = Vec3::new(place.pos.x - 12.0, self.world.ground_height(place.pos.x - 12.0, place.pos.y), place.pos.y);
+            self.pool_admitted = true;
+            if let Some(entry) = self.pool_entry_position() {
+                self.player.pos = entry;
+            }
             self.player.vel = Vec3::ZERO;
+            self.player.vy = 0.0;
+            self.player.swimming = false;
             self.toast("Билет в бассейн оформлен · $15");
         } else {
             self.ride_origin = self.player.pos;
@@ -2197,10 +2574,11 @@ impl Game {
             return;
         }
         if self.enter_building() { return; }
-        if let Some(place) = self.places.nearest(Vec2::new(self.player.pos.x, self.player.pos.z), |kind| {
+        if let Some(place) = self.places.nearest_access(Vec2::new(self.player.pos.x, self.player.pos.z), |kind| {
             matches!(kind, PlaceKind::BusStop | PlaceKind::Pool | PlaceKind::Amusement)
         }) {
-            let distance = planar_distance(self.player.pos, Vec3::new(place.pos.x, self.player.pos.y, place.pos.y));
+            let target = place.access_point();
+            let distance = planar_distance(self.player.pos, Vec3::new(target.x, self.player.pos.y, target.y));
             if distance < 6.0 {
                 match place.kind {
                     PlaceKind::BusStop => self.board_bus(place),
@@ -2225,20 +2603,50 @@ impl Game {
             self.toast(game::jobs::JobStartError::Busy.message());
             return;
         }
-        let driver = self.player.car.and_then(|i| self.car_snapshot(i));
+        let mut driver = self.player.car.and_then(|i| self.car_snapshot(i));
         let mut transfer = None;
+        let mut reserved_job_car = false;
+        if matches!(kind, JobKind::Police | JobKind::Paramedic) {
+            if self.player.car.is_some() {
+                self.toast("Выйдите из машины и заберите служебный транспорт");
+                return;
+            }
+            let car_kind = if kind == JobKind::Police { KIND_POLICE } else { KIND_VAN };
+            let Some(index) = self.spawn_job_vehicle(car_kind, self.jobs.site(kind)) else {
+                self.toast("Не удалось выделить служебную машину — место занято");
+                return;
+            };
+            self.jobs_car = Some(index);
+            self.player.car = Some(index);
+            if let Some(car) = self.cars.get_mut(index) {
+                car.driver = Driver::Player;
+                car.wanted_car = false;
+                car.cops_out = false;
+            }
+            driver = self.car_snapshot(index);
+            reserved_job_car = true;
+        }
         if kind == JobKind::Transfer {
             let Some(index) = self.spawn_transfer_car() else {
                 self.toast("Не удалось выделить машину — место занято");
                 return;
             };
             transfer = self.car_snapshot(index);
+            reserved_job_car = true;
         }
         match self.jobs.start(kind, driver, transfer) {
             Ok(event) => self.apply_job_event(event),
             Err(error) => {
-                if kind == JobKind::Transfer {
-                    if let Some(id) = self.jobs_car.take().and_then(|i| self.car_id(i)) { self.release_job_car(id); }
+                if reserved_job_car {
+                    if let Some(id) = self.jobs_car.take().and_then(|i| self.car_id(i)) {
+                        self.release_job_car(id);
+                        if let Some(car) = self.cars.get_mut(id.index).filter(|car| car.generation == id.generation) {
+                            if self.player.car == Some(id.index) {
+                                self.player.car = None;
+                            }
+                            car.driver = Driver::None;
+                        }
+                    }
                 }
                 self.toast(error.message());
             }
@@ -2330,6 +2738,17 @@ impl Game {
         }
     }
 
+    fn shop_item_count(&self) -> usize {
+        match self.mode {
+            Mode::Shop(ShopKind::Weapons) => WEAPONS_CATALOG.len(),
+            Mode::Shop(ShopKind::Clothes) => shops::CLOTHES_CATALOG.len(),
+            Mode::Shop(ShopKind::Restaurant) => shops::FOOD_CATALOG.len(),
+            Mode::Shop(ShopKind::Dealership) => shops::CAR_DEALS.len(),
+            Mode::Shop(ShopKind::Nuclear) => 5,
+            _ => 1,
+        }
+    }
+
     fn buy_selected(&mut self) {
         match self.mode {
             Mode::Shop(ShopKind::Weapons) => {
@@ -2376,8 +2795,92 @@ impl Game {
                     }
                 }
             }
+            Mode::Shop(ShopKind::Restaurant) => {
+                let Some(offer) = shops::food_offer(self.shop_sel) else { return };
+                if self.player.hunger >= 100.0 && self.player.hp >= 100.0 {
+                    self.toast("Вы полностью сыты и здоровы");
+                    return;
+                }
+                if self.player.money < offer.price {
+                    self.toast(shops::PurchaseError::InsufficientFunds { price: offer.price, available: self.player.money }.message());
+                    return;
+                }
+                self.player.money -= offer.price;
+                let restored = self.player.eat(offer.satiety);
+                self.player.hp = (self.player.hp + 8.0).min(100.0);
+                self.toast(&format!("{}: +{} сытости", offer.name, restored as u32));
+                self.save_cd = 0.0;
+            }
+            Mode::Shop(ShopKind::Dealership) => {
+                let id = self.shop_sel;
+                if self.owned_cars.contains(&id) {
+                    match shops::sell_car(id, &mut self.player.money, &mut self.owned_cars) {
+                        Ok(deal) => {
+                            if let Some(index) = self.cars.iter().rposition(|car| car.alive && car.deal_id == Some(id)) {
+                                self.cars[index].alive = false;
+                                self.cars[index].driver = Driver::None;
+                            }
+                            self.toast(&format!("{} продан за ${}", deal.name, money(deal.sell_price)));
+                            self.save_cd = 0.0;
+                        }
+                        Err(error) => self.toast(error.message()),
+                    }
+                } else {
+                    match shops::buy_car(id, &mut self.player.money, &mut self.owned_cars) {
+                        Ok(deal) => {
+                            let mut pos = self.world.garage + Vec3::new(4.0 + (self.owned_cars.len() % 4) as f32 * 5.0, 0.0, 14.0);
+                            self.world.collide_circle(&mut pos, 1.7);
+                            pos.y = self.world.ground_height(pos.x, pos.z);
+                            let mut car = Car::new(deal.kind, pos, FRAC_PI_2, car::hex_color(if id == 0 { 0xd8b21c } else { 0x8b98a8 }));
+                            car.deal_id = Some(id);
+                            car.driver = Driver::None;
+                            self.add_car(car);
+                            self.toast(&format!("{} куплен и ждёт у гаража", deal.name));
+                            self.save_cd = 0.0;
+                        }
+                        Err(error) => self.toast(error.message()),
+                    }
+                }
+            }
+            Mode::Shop(ShopKind::Nuclear) => {
+                if self.shop_sel < 4 {
+                    self.nuclear_target = Some(self.shop_sel);
+                    self.toast("Цель выбрана. Нажмите «ЗАПУСТИТЬ» для подтверждения.");
+                } else if let Some(index) = self.nuclear_target {
+                    self.launch_nuclear(index);
+                } else {
+                    self.toast("Сначала выберите цель");
+                }
+            }
             _ => {}
         }
+    }
+
+    fn launch_nuclear(&mut self, target_index: usize) {
+        let target = match target_index {
+            0 => Vec3::ZERO,
+            1 => self.world.police_station,
+            2 => self.world.hospital,
+            _ => self.places.nearest(Vec2::new(-352.0, -352.0), |kind| kind == PlaceKind::Gang)
+                .map(|place| Vec3::new(place.pos.x, 0.0, place.pos.y))
+                .unwrap_or(Vec3::new(-352.0, 0.0, -352.0)),
+        };
+        let ground = self.world.ground_height(target.x, target.z);
+        let impact = Vec3::new(target.x, ground + 1.0, target.z);
+        self.world.destroy_buildings(target.xz(), 95.0);
+        self.fx.explosion(impact);
+        self.blast(impact, 145.0, 520.0);
+        self.flash = 1.0;
+        self.player.shake = 1.0;
+        self.player.crime(50.0);
+        self.alarm = 8.0;
+        for ped in &mut self.peds {
+            if ped.pos.distance(impact) < 220.0 { ped.panic_now(); }
+        }
+        self.nuclear_target = None;
+        self.mode = Mode::Play;
+        self.save_cd = 0.0;
+        self.toast("ЯДЕРНЫЙ УДАР: район уничтожен");
     }
 
     fn update_bullets(&mut self, dt: f32) {
@@ -2472,6 +2975,62 @@ impl Game {
         self.bullets = keep;
     }
 
+    fn update_rockets(&mut self, dt: f32) {
+        let mut keep = Vec::new();
+        for mut rocket in std::mem::take(&mut self.rockets) {
+            rocket.life -= dt;
+            let start = rocket.pos;
+            let step = rocket.vel * dt;
+            let dir = rocket.vel.normalize_or_zero();
+            rocket.pos += step;
+            self.fx.smoke(rocket.pos - dir * 0.4, 1, 0.22, 0.35);
+            let mut impact = None;
+            if let Some(distance) = self.world.raycast_solid(start, dir, step.length() + 0.25) {
+                impact = Some(start + dir * distance);
+            } else if rocket.pos.y <= self.world.ground_height(rocket.pos.x, rocket.pos.z) + 0.15 {
+                impact = Some(rocket.pos);
+            } else {
+                for car in &self.cars {
+                    if car.alive && ray_car(start, dir, car).map(|distance| distance < step.length() + 0.7).unwrap_or(false) {
+                        impact = Some(rocket.pos);
+                        break;
+                    }
+                }
+                if impact.is_none() {
+                    for ped in &self.peds {
+                        if ped.dead { continue; }
+                        let center = ped.pos + Vec3::Y * 0.9;
+                        if closest_on_seg(start, rocket.pos, center).distance(center) < 0.85 {
+                            impact = Some(rocket.pos);
+                            break;
+                        }
+                    }
+                }
+                if impact.is_none() {
+                    for officer in &self.police.officers {
+                        if officer.dead { continue; }
+                        let center = officer.pos + Vec3::Y * 1.0;
+                        if closest_on_seg(start, rocket.pos, center).distance(center) < 0.8 {
+                            impact = Some(rocket.pos);
+                            break;
+                        }
+                    }
+                }
+            }
+            if impact.is_none() && rocket.life <= 0.0 { impact = Some(rocket.pos); }
+            if let Some(pos) = impact {
+                self.fx.explosion(pos);
+                self.blast(pos, 11.0, 220.0);
+                self.flash = (self.flash + 0.45).min(1.0);
+                self.player.shake = (self.player.shake + 0.65).min(1.0);
+                self.player.crime(1.8);
+            } else {
+                keep.push(rocket);
+            }
+        }
+        self.rockets = keep;
+    }
+
     fn update_grenades(&mut self, dt: f32) {
         let mut keep: Vec<Grenade> = Vec::new();
         let mut pending = std::mem::take(&mut self.grenades);
@@ -2548,10 +3107,24 @@ impl Game {
         }
         let stars = self.player.wanted.stars();
         let ppos = self.player.pos;
+        let police_target = if self.player.wanted.searching() { self.last_seen } else { ppos };
+        let in_car = self.player.car.is_some();
+        self.police.reconcile_air(stars, police_target);
+        let air_attacks = self.police.update_air(dt, &self.world, police_target, self.player.wanted.searching());
+        for (origin, direction) in air_attacks {
+            for shot in 0..3 {
+                let spread = (shot - 1) as f32 * 0.018;
+                let side = Vec3::new(direction.z, 0.0, -direction.x) * spread;
+                let aim = (direction + side).normalize_or_zero();
+                self.bullets.push(Bullet::new(origin, aim * 95.0, if in_car { 10.0 } else { 16.0 }, false));
+                self.fx.muzzle(origin, aim);
+            }
+            if let Some(audio) = &self.audio { audio.play_variant(Effect::Shot, 0.7); }
+        }
         if stars > 0 {
             self.calm_t = 0.0;
             self.cop_spawn_cd -= dt;
-            let want = (stars as usize).min(6);
+            let want = self.player.wanted.desired_ground_units();
             if self.cop_ids.len() < want && self.cop_spawn_cd <= 0.0 {
                 self.spawn_cop();
                 self.cop_spawn_cd = (4.2 - stars as f32 * 0.45).max(1.5);
@@ -2595,7 +3168,6 @@ impl Game {
                 }
             }
         }
-        let in_car = self.player.car.is_some();
         let police_target = if self.player.wanted.searching() { self.last_seen } else { ppos };
         let bullets_before = self.bullets.len();
         self.police.update(dt, &self.world, self.player.wanted.stars(), police_target, police_target + Vec3::Y * 1.55, in_car, &mut self.bullets, &mut self.fx);
@@ -2627,7 +3199,8 @@ impl Game {
         self.cop_ids.push(i);
     }
 
-    fn add_car(&mut self, car: Car) -> usize {
+    fn add_car(&mut self, mut car: Car) -> usize {
+        car.flying = car.flying || self.cheats.flying_cars;
         if let Some(i) = self.cars.iter().position(|c| !c.alive && c.driver == Driver::None) {
             let generation = self.cars[i].generation.saturating_add(1);
             self.cars[i] = car;
@@ -2652,23 +3225,12 @@ impl Game {
                 if !c2.alive {
                     continue;
                 }
-                let r1 = c1.spec().radius;
-                let r2 = c2.spec().radius;
-                let d = Vec3::new(c2.pos.x - c1.pos.x, 0.0, c2.pos.z - c1.pos.z);
-                let dist = d.length();
-                let min = r1 + r2;
-                if dist < min && dist > 1e-3 {
-                    let nrm = d / dist;
-                    let push = (min - dist) * 0.5;
-                    c1.pos -= nrm * push;
-                    c2.pos += nrm * push;
-                    let rel = (c1.vel - c2.vel).dot(nrm);
-                    if rel > 6.0 {
-                        let dmg = (rel - 6.0) * 1.6;
-                        c1.damage(dmg);
-                        c2.damage(dmg);
-                        c1.vel -= nrm * rel * 0.5;
-                        c2.vel += nrm * rel * 0.5;
+                let reach = c1.spec().radius + c2.spec().radius;
+                if c1.pos.distance_squared(c2.pos) > reach * reach {
+                    continue;
+                }
+                if let Some(closing) = car::resolve_car_pair(c1, c2) {
+                    if closing > 6.0 {
                         let mid = (c1.pos + c2.pos) * 0.5 + Vec3::Y * 0.8;
                         self.fx.sparks(mid, Vec3::Y, 5);
                         if self.player.car == Some(i) || self.player.car == Some(j) {
@@ -2678,19 +3240,59 @@ impl Game {
                 }
             }
         }
+        for car in &mut self.cars {
+            if car.alive {
+                car.resolve_world_collisions(&mut self.world);
+            }
+        }
     }
 
     fn update_peds(&mut self, dt: f32) {
-        let threat = if self.alarm > 0.0 { Some(self.player.pos) } else { None };
-        {
-            let world = &self.world;
-            for p in &mut self.peds {
-                p.update(dt, world, threat, &mut self.rng);
-                let far = p.pos.distance(self.player.pos) > 360.0;
-                let old_dead = p.dead && p.dead_t > 25.0 && p.pos.distance(self.player.pos) > 70.0;
-                if p.kind == PED_CIV && (far || old_dead) {
-                    *p = Ped::new(PED_CIV, world.any_sidewalk_near(&mut self.rng, self.player.pos, 95.0), &mut self.rng);
+        let threat = if self.alarm > 0.0 || self.peds.iter().any(|p| !p.dead && (p.hostile || p.gang_alert)) {
+            Some(self.player.pos)
+        } else {
+            None
+        };
+        for p in &mut self.peds {
+            p.sim_time = self.time;
+            p.refresh_danger_stance(&self.world);
+            p.update(dt, &mut self.world, threat, &mut self.rng);
+            let far = p.pos.distance(self.player.pos) > 360.0;
+            let old_dead = p.dead && p.dead_t > 25.0 && p.pos.distance(self.player.pos) > 70.0;
+            if p.kind == PED_CIV && (old_dead || (far && p.home_building.is_none())) {
+                let replacement = p.home_building.and_then(|building| {
+                    Ped::new_at_apartment_door(PED_CIV, building, &self.world, &mut self.rng)
+                }).unwrap_or_else(|| Ped::new(PED_CIV, self.world.any_sidewalk_near(&mut self.rng, self.player.pos, 95.0), &mut self.rng));
+                *p = replacement;
+            }
+        }
+        for i in 0..self.peds.len() {
+            if self.peds[i].dead || !self.peds[i].hostile || self.player.car.is_some() {
+                continue;
+            }
+            let distance = self.peds[i].pos.distance(self.player.pos);
+            if distance > 32.0 {
+                continue;
+            }
+            let origin = self.peds[i].eye();
+            let target = self.player.pos + Vec3::Y * 1.15;
+            if !game::combat_ai::has_sight(&self.world, origin, target, 34.0) {
+                continue;
+            }
+            if self.peds[i].armed && self.peds[i].fire_cooldown > 0.39 {
+                let direction = (target - origin).normalize_or_zero();
+                let damage = if self.peds[i].kind == PED_GANG { 12.0 } else { 8.0 };
+                self.bullets.push(Bullet::new(origin + direction * 0.45, direction * 72.0, damage, false));
+                if let Some(audio) = &self.audio { audio.play_variant(Effect::Shot, 0.82); }
+            } else if self.peds[i].melee_cooldown > 0.58 && distance < 1.85 {
+                let away = (self.player.pos - self.peds[i].pos).normalize_or_zero();
+                let damage = if self.peds[i].kind == PED_GANG { 16.0 } else { 10.0 };
+                if self.damage_player(damage) {
+                    continue;
                 }
+                self.player.vel += away * 3.0 + Vec3::Y * 1.5;
+                self.fx.blood(self.player.pos + Vec3::Y, -away);
+                if let Some(audio) = &self.audio { audio.play_variant(Effect::Punch, 0.88); }
             }
         }
         self.update_gangs(dt);
@@ -2726,15 +3328,11 @@ impl Game {
         }
     }
 
-    fn update_gangs(&mut self, dt: f32) {
+    fn update_gangs(&mut self, _dt: f32) {
         let Some(territory) = self.places.places.iter().find(|place| place.kind == PlaceKind::Gang) else { return };
         let territory_pos = Vec3::new(territory.pos.x, 0.0, territory.pos.y);
         let player = self.player.pos;
         let player_in_zone = Vec3::new(player.x - territory_pos.x, 0.0, player.z - territory_pos.z).length() < 82.0;
-        let nearby: Vec<(usize, Vec3)> = self.peds.iter().enumerate()
-            .filter(|(_, ped)| ped.kind == PED_GANG && !ped.dead)
-            .map(|(index, ped)| (index, ped.pos))
-            .collect();
         for index in 0..self.peds.len() {
             if self.peds[index].kind != PED_GANG { continue; }
             let player_distance = Vec3::new(self.peds[index].pos.x - player.x, 0.0, self.peds[index].pos.z - player.z).length();
@@ -2747,7 +3345,7 @@ impl Game {
                         self.world.building_at(Vec2::new(candidate.x, candidate.z)).is_none().then_some(candidate)
                     }).unwrap_or(territory_pos + Vec3::new(38.0, 0.0, 38.0));
                     let mut replacement = Ped::new(PED_GANG, spawn, &mut self.rng);
-                    replacement.home = territory_pos;
+                    replacement.home = Some(territory_pos);
                     replacement.target = territory_pos;
                     self.peds[index] = replacement;
                 }
@@ -2761,21 +3359,13 @@ impl Game {
                 self.peds[index].gang_alert = false;
             }
             if !self.peds[index].gang_alert { continue; }
-            let allies: Vec<Vec3> = nearby.iter().copied()
-                .filter(|(other, _)| *other != index)
-                .map(|(_, pos)| pos)
-                .filter(|pos| pos.distance(self.peds[index].pos) < 30.0)
-                .collect();
-            let direction = combat_ai::pursuit_direction(&self.world, self.peds[index].pos, player, &allies, self.peds[index].anim + index as f32);
-            let speed = if player_distance > 1.35 { 4.6 } else { 0.0 };
-            self.peds[index].steer(dt, &self.world, direction, speed);
-            let sight = combat_ai::has_sight(&self.world, self.peds[index].eye(), player + Vec3::Y * 1.2, 45.0);
-            if player_distance < 1.7 && sight && self.peds[index].attack_cd <= 0.0 && territory_distance < 100.0 {
-                self.peds[index].attack_cd = 0.62;
-                if let Some(audio) = &self.audio { audio.play_variant(Effect::Punch, 0.95); }
-                if self.damage_player(22.0) { break; }
-                self.player.vel += direction * 4.0 + Vec3::Y * 2.0;
-                self.fx.blood(player + Vec3::Y, -direction);
+            self.peds[index].hostile = true;
+            self.peds[index].aggression = self.peds[index].aggression.max(0.85);
+            self.peds[index].home = Some(territory_pos);
+            if territory_distance > 100.0 {
+                self.peds[index].gang_alert = false;
+                self.peds[index].hostile = false;
+                self.peds[index].target = territory_pos;
             }
         }
     }
@@ -2841,13 +3431,14 @@ impl Game {
     fn maintain_traffic(&mut self, dt: f32) {
         self.traffic_cd -= dt;
         let alive = self.cars.iter().filter(|c| c.alive && c.driver == Driver::Traffic).count();
-        if alive < 38 && self.traffic_cd <= 0.0 && self.cars.len() < 100 {
-            self.traffic_cd = 1.1;
-            for _ in 0..6 {
-                let c = car::spawn_traffic_car(&mut self.rng, &self.world);
-                if c.pos.distance(self.player.pos) > 70.0 {
-                    self.add_car(c);
-                    break;
+        if alive < 64 && self.traffic_cd <= 0.0 {
+            self.traffic_cd = 0.75;
+            for _ in 0..8 {
+                if let Some(c) = car::spawn_traffic_car(&mut self.rng, &mut self.world, &self.cars, self.player.pos) {
+                    if c.pos.distance(self.player.pos) > 70.0 {
+                        self.add_car(c);
+                        break;
+                    }
                 }
             }
         }
@@ -2856,7 +3447,7 @@ impl Game {
             if !c.alive {
                 continue;
             }
-            if c.driver == Driver::Traffic && c.pos.distance(ppos) > 280.0 {
+            if c.driver == Driver::Traffic && c.pos.distance(ppos) > 340.0 {
                 c.alive = false;
                 c.driver = Driver::None;
             }
@@ -3085,8 +3676,11 @@ fn outfit_appearance(outfit: Outfit) -> Appearance {
     let skin = color(outfit.skin).unwrap_or([0.66, 0.43, 0.30, 1.0]);
     Appearance {
         top, bottom, skin, hat: color(outfit.hat),
+        hair_style: outfit.hair_style,
+        hair_color: outfit.hair_color,
         top_style: if outfit.top.offer().style == shops::ClothingStyle::Hoodie { TOP_HOODIE } else { TOP_TEE },
         bottom_style: if outfit.bottom.offer().style == shops::ClothingStyle::Cargo { 1 } else { 0 },
+        ..Appearance::default()
     }
 }
 
@@ -3096,6 +3690,7 @@ fn weapon_icon_stem(action: WeaponAction) -> &'static str {
         WeaponAction::Unlock(shops::WeaponId::Smg) => "weapon_smg",
         WeaponAction::Unlock(shops::WeaponId::Shotgun) => "weapon_shotgun",
         WeaponAction::Unlock(shops::WeaponId::Rifle) => "weapon_rifle",
+        WeaponAction::Unlock(shops::WeaponId::Rpg) => "weapon_rpg",
         WeaponAction::RefillAmmo => "ammo_refill",
         WeaponAction::Armor => "armor",
     }
@@ -3241,6 +3836,13 @@ impl Game {
         let mut draw = DrawData::new(cam, atmo);
         let Some(interior) = &self.interior else { return draw };
         interior.draw(&mut draw);
+        if (interior.secret_available && !interior.secret_collected) || (interior.is_horror_house() && !interior.reward_claimed) {
+            let secret = interior.template.secret + Vec3::Y * 0.55;
+            let rotation = Mat4::from_translation(secret) * Mat4::from_rotation_y(self.time * 1.8) * Mat4::from_scale(Vec3::splat(0.8));
+            let color = if interior.is_horror_house() { [2.0, 1.25, 0.2, 1.0] } else { [0.35, 1.8, 0.75, 1.0] };
+            draw.push_opaque(self.micro_box, vec![Instance::unlit(rotation, color)]);
+            draw.push_add(self.fx.bill, vec![Instance::unlit(billboard(self.cam.eye, secret, 1.0, 0.0) * Mat4::from_scale(Vec3::new(1.8, 1.8, 1.8)), color)]);
+        }
         let mut characters = CharacterBatch::default();
         for npc in &interior.npcs {
             characters.push(CharacterPose {
@@ -3331,6 +3933,7 @@ impl Game {
         let mut front_i: Vec<Vec<Instance>> = (0..np).map(|_| Vec::new()).collect();
         let mut rear_i: Vec<Vec<Instance>> = (0..np).map(|_| Vec::new()).collect();
         let mut wheel_i: Vec<Vec<Instance>> = (0..np).map(|_| Vec::new()).collect();
+        let mut door_i: Vec<Vec<Instance>> = (0..np).map(|_| Vec::new()).collect();
         let mut bar_i: Vec<Instance> = Vec::new();
         let mut siren_add: Vec<Instance> = Vec::new();
         let mut shadows: Vec<Instance> = Vec::new();
@@ -3341,7 +3944,7 @@ impl Game {
                 continue;
             }
             let k = car.kind.min(np - 1);
-            let base = car::identity(car.pos + Vec3::Y * 0.02, car.yaw);
+            let base = car.render_transform();
             let mut tint = car.color;
             if car.hit_flash > 0.0 {
                 tint = mix4(tint, [1.6, 1.6, 1.6, 1.0], (car.hit_flash / 0.25).clamp(0.0, 1.0) * 0.75);
@@ -3352,6 +3955,9 @@ impl Game {
             body_i[k].push(Instance::new(base, tint));
             trim_i[k].push(Instance::new(base, [1.0, 1.0, 1.0, 1.0]));
             wheel_i[k].push(Instance::new(base, [1.0, 1.0, 1.0, 1.0]));
+            for side in DoorSide::ALL {
+                door_i[k].push(Instance::new(car.door_transform(side), car.door_tint()));
+            }
             let front_e = if car.wrecked || (self.player.car == Some(car_index) && !self.headlights) { 0.0 } else { head };
             let rear_e = if car.wrecked {
                 0.0
@@ -3369,7 +3975,7 @@ impl Game {
                 let on_blue = [0.15, 0.3, 2.4, 1.0];
                 let off = [0.04, 0.04, 0.06, 1.0];
                 let (cr, cb) = if phase > 0.0 { (on_red, off) } else { (off, on_blue) };
-                let roof = car::identity(car.pos + Vec3::Y * 1.62, car.yaw);
+                let roof = base * Mat4::from_translation(Vec3::new(0.0, 1.62, 0.0));
                 for (lx, cc) in [(-0.28f32, cr), (0.28f32, cb)] {
                     let m = roof
                         * Mat4::from_translation(Vec3::new(lx, 0.0, -0.15))
@@ -3389,6 +3995,7 @@ impl Game {
             draw.push_opaque(self.cm.front[k], std::mem::take(&mut front_i[k]));
             draw.push_opaque(self.cm.rear[k], std::mem::take(&mut rear_i[k]));
             draw.push_opaque(self.cm.wheels[k], std::mem::take(&mut wheel_i[k]));
+            draw.push_opaque(self.cm.doors[k], std::mem::take(&mut door_i[k]));
         }
         draw.push_opaque(self.cm.bar, bar_i);
         draw.push_add(self.cm.quad, siren_add);
@@ -3396,7 +4003,12 @@ impl Game {
         let mut characters = CharacterBatch::default();
         if self.player.car.is_none() {
             let ground = self.world.ground_height(self.player.pos.x, self.player.pos.z);
-            let action = if self.player.melee_t >= 0.0 {
+            let action = if let Some(entry) = self.vehicle_entry.as_ref() {
+                if entry.exiting { CharacterAction::ExitVehicle { progress: entry.time } }
+                else { CharacterAction::EnterVehicle { progress: entry.time } }
+            } else if self.player.swimming {
+                CharacterAction::Swim { phase: self.player.gait_phase }
+            } else if self.player.melee_t >= 0.0 {
                 CharacterAction::Melee { progress: self.player.melee_t }
             } else if self.player.weapon > 0 && (self.player.aiming || self.player.fire_cd > 0.0) {
                 CharacterAction::Aim {
@@ -3424,10 +4036,13 @@ impl Game {
                     CharacterAction::Aim { direction: (self.player.pos + Vec3::Y * 1.3 - o.pos).normalize_or_zero(), weight: 1.0, recoil: 0.0 }
                 } else { CharacterAction::None },
                 death_time: o.dead.then_some(o.dead_t),
-            }, Appearance { top: [0.055, 0.085, 0.18, 1.0], bottom: [0.035, 0.045, 0.09, 1.0], skin: [0.66, 0.43, 0.30, 1.0], hat: Some([0.035, 0.05, 0.11, 1.0]), top_style: TOP_TEE, bottom_style: 0 });
+            }, Appearance { top: [0.055, 0.085, 0.18, 1.0], bottom: [0.035, 0.045, 0.09, 1.0], skin: [0.66, 0.43, 0.30, 1.0], hat: Some([0.035, 0.05, 0.11, 1.0]), top_style: TOP_TEE, bottom_style: 0, ..Appearance::default() });
         }
         if let Some(pos) = self.jobs.passenger_pickup() {
             characters.push(CharacterPose { pos, yaw: PI, velocity: Vec3::ZERO, gait_phase: 0.0, idle_time: self.time, airborne: None, action: CharacterAction::None, death_time: None }, Appearance::default());
+        }
+        if let Some(pos) = self.jobs.patient_pickup() {
+            characters.push(CharacterPose { pos, yaw: 0.0, velocity: Vec3::ZERO, gait_phase: 0.0, idle_time: self.time, airborne: None, action: CharacterAction::None, death_time: None }, Appearance { top: [0.55, 0.2, 0.18, 1.0], bottom: [0.16, 0.18, 0.22, 1.0], skin: [0.78, 0.62, 0.52, 1.0], ..Appearance::default() });
         }
         characters.draw(&self.pm, &mut draw);
         peds::build(&self.peds, &self.pm, &mut draw, eye);
@@ -3484,6 +4099,10 @@ impl Game {
             let m = m * Mat4::from_scale(Vec3::new(0.09, 0.55, 0.09));
             tracers.push(Instance::unlit(m, [2.2, 1.7, 0.8, 1.0]));
         }
+        for rocket in &self.rockets {
+            let m = billboard(eye, rocket.pos, 1.0, 0.0) * Mat4::from_scale(Vec3::new(0.16, 1.1, 0.16));
+            tracers.push(Instance::unlit(m, [2.4, 1.2, 0.25, 1.0]));
+        }
         draw.push_add(self.fx.bill, tracers);
 
         // street lamp pools at night
@@ -3524,7 +4143,13 @@ impl Game {
             beacon(pos, if kind == ShopKind::Weapons { [1.0, 0.48, 0.12, 1.0] } else { [0.95, 0.25, 0.65, 1.0] }, 0.7);
         }
         for kind in JobKind::ALL {
-            let color = match kind { JobKind::Taxi => [0.45, 0.9, 0.2, 1.0], JobKind::Courier => [0.3, 0.55, 1.0, 1.0], JobKind::Transfer => [0.7, 0.4, 1.0, 1.0] };
+            let color = match kind {
+                JobKind::Taxi => [0.45, 0.9, 0.2, 1.0],
+                JobKind::Courier => [0.3, 0.55, 1.0, 1.0],
+                JobKind::Transfer => [0.7, 0.4, 1.0, 1.0],
+                JobKind::Police => [0.25, 0.5, 1.0, 1.0],
+                JobKind::Paramedic => [0.3, 0.95, 0.62, 1.0],
+            };
             beacon(self.jobs.site(kind), color, 0.62);
         }
         if let Some(pos) = self.jobs.active_destination() { beacon(pos, [1.0, 0.8, 0.18, 1.0], 1.0); }
@@ -3536,6 +4161,7 @@ impl Game {
         draw.push_add(self.glow_flat, beacon_glows);
 
         draw.push_decal(self.fx.flat_shadow, shadows);
+        police::draw_air(&self.police.air, &self.air_meshes, &mut draw, self.time, night);
         self.fx.build(&mut draw, eye);
         draw
     }
@@ -3583,6 +4209,10 @@ impl Game {
                     PlaceKind::Abandoned => Some(MarkerKind::Abandoned),
                     PlaceKind::Hospital | PlaceKind::PoliceStation => Some(MarkerKind::Police),
                     PlaceKind::Garage => Some(MarkerKind::Transfer),
+                    PlaceKind::Restaurant => Some(MarkerKind::Restaurant),
+                    PlaceKind::CarDealership => Some(MarkerKind::CarDealership),
+                    PlaceKind::NuclearSite => Some(MarkerKind::NuclearSite),
+                    PlaceKind::HorrorHouse => Some(MarkerKind::HorrorHouse),
                     PlaceKind::House | PlaceKind::Apartment | PlaceKind::Secret => None,
                 };
                 if let Some(kind) = kind { markers.push(Marker { pos, kind }); }
@@ -3594,6 +4224,7 @@ impl Game {
         for kind in JobKind::ALL {
             markers.push(Marker { pos: self.jobs.site(kind), kind: match kind {
                 JobKind::Taxi => MarkerKind::Taxi, JobKind::Courier => MarkerKind::Courier, JobKind::Transfer => MarkerKind::Transfer,
+                JobKind::Police => MarkerKind::Police, JobKind::Paramedic => MarkerKind::Paramedic,
             } });
         }
         if let Some(pos) = self.jobs.active_destination() {
@@ -3643,12 +4274,7 @@ impl Game {
                 let markers = self.map_markers();
                 let heading = self.player.car.and_then(|i| self.cars.get(i)).map_or(self.cam_yaw, |car| car.yaw);
                 self.map.draw_full(ui, self.player.pos, heading, &markers);
-                for (i, (kind, label)) in [
-                    (PlaceKind::WeaponShop, "ОРУЖИЕ"),
-                    (PlaceKind::ClothingShop, "ОДЕЖДА"),
-                    (PlaceKind::GroceryShop, "ПРОДУКТЫ"),
-                    (PlaceKind::BusStop, "АВТОБУС"),
-                ].into_iter().enumerate() {
+                for (i, (kind, label)) in MAP_DESTINATIONS.into_iter().enumerate() {
                     if let Some(place) = self.places.nearest(Vec2::new(self.player.pos.x, self.player.pos.z), |candidate| candidate == kind) {
                         self.button(ui, 452.0 + i as f32 * 160.0, 690.0, 150.0, 28.0, label, self.map.route_place() == Some(place.id), 10, i);
                     }
@@ -3661,7 +4287,6 @@ impl Game {
             Mode::ConfirmSlot => self.confirm_slot_ui(ui, w, h),
             Mode::Character => self.character_ui(ui, w, h),
             Mode::Cheats => self.cheats_ui(ui, w, h),
-            Mode::Guide => self.guide_ui(ui, w, h),
         }
         if self.mode_t < 0.32 {
             ui_menu::draw_transition(ui, 1.0 - self.mode_t / 0.32);
@@ -3670,7 +4295,7 @@ impl Game {
 
     fn menu(&mut self, ui: &mut UiRenderer, w: f32, h: f32) {
         ui_menu::draw_title(ui, self.city, self.menu_time);
-        let labels = ["НОВАЯ ИГРА", "ПРОДОЛЖИТЬ", "НАСТРОЙКИ", "УПРАВЛЕНИЕ", "КАРТА ГОРОДА", "ПЕРСОНАЖ", "ЧИТ-КОДЫ", "ГАЙД-ПЛЕЕР", "ВЫХОД"];
+        let labels = ["НОВАЯ ИГРА", "ПРОДОЛЖИТЬ", "НАСТРОЙКИ", "УПРАВЛЕНИЕ", "КАРТА ГОРОДА", "ПЕРСОНАЖ", "ЧИТ-КОДЫ", "ВЫХОД"];
         for i in 0..MENU_ITEMS {
             let [x, y, bw, bh] = ui_menu::title_button_rect(i);
             self.button(ui, x, y, bw, bh, labels[i], self.menu_sel == i, 0, i);
@@ -3678,6 +4303,7 @@ impl Game {
         ui.text(FONT_UI, 72.0, 672.0, 13.0, [0.65, 0.75, 0.86, 0.55], Align::Left, "W/S — выбор    ENTER — подтвердить");
         ui.text(FONT_UI, 72.0, 696.0, 12.0, [0.41, 0.54, 0.68, 0.65], Align::Left, &format!("FGA {} · город #{}", VERSION, self.day + 1));
         ui.text(FONT_UI, w - 24.0, h - 24.0, 12.0, [0.65, 0.75, 0.86, 0.45], Align::Right, "Rust / wgpu · процедурный город");
+        ui.text(FONT_UI, w * 0.5, h - 13.0, 9.0, [0.72, 0.78, 0.86, 0.42], Align::Center, "Создатель не поддерживает всё, что происходит в игре. Всё это вымысел.");
 
         let [cx, cy, cw, _] = ui_menu::TITLE_DOSSIER_RECT;
         ui.text(FONT_BOLD, cx + 28.0, cy + 24.0, 13.0, [0.20, 0.94, 0.85, 1.0], Align::Left, "FGA / ЛИЧНОЕ ДЕЛО");
@@ -3699,11 +4325,68 @@ impl Game {
         ui.text(FONT_UI, cx + 28.0, cy + 540.0, 12.0, if self.has_profile { [0.20, 0.94, 0.85, 0.8] } else { [0.41, 0.54, 0.68, 0.8] }, Align::Left, &save_label);
     }
 
+    fn world_labels(&self, ui: &mut UiRenderer, w: f32, h: f32) {
+        let cam = Camera {
+            eye: self.cam.eye,
+            target: self.cam.target,
+            fov_y: (self.cam.fov * PI / 180.0).clamp(0.6, 1.6),
+            aspect: w / h,
+            near: 0.2,
+            far: 950.0,
+        };
+        let vp = cam.view_proj();
+        for place in &self.places.places {
+            let color = match place.kind {
+                PlaceKind::WeaponShop => [0.95, 0.35, 0.28],
+                PlaceKind::ClothingShop => [0.88, 0.38, 0.82],
+                PlaceKind::GroceryShop => [0.48, 0.88, 0.48],
+                PlaceKind::Hospital => [0.86, 0.92, 1.0],
+                PlaceKind::PoliceStation => [0.32, 0.58, 1.0],
+                PlaceKind::Garage => [0.95, 0.70, 0.28],
+                PlaceKind::Restaurant => [1.0, 0.66, 0.24],
+                PlaceKind::CarDealership => [0.28, 0.68, 1.0],
+                PlaceKind::NuclearSite => [0.76, 1.0, 0.28],
+                PlaceKind::Pool => [0.25, 0.78, 1.0],
+                PlaceKind::Amusement => [1.0, 0.45, 0.72],
+                PlaceKind::Gang => [1.0, 0.16, 0.12],
+                PlaceKind::Abandoned | PlaceKind::Secret => [0.90, 0.76, 0.34],
+                PlaceKind::HorrorHouse => [0.68, 0.24, 0.92],
+                _ => continue,
+            };
+            if matches!(place.kind, PlaceKind::Secret) && self.collected_secrets.get(&place.id).copied().unwrap_or(false) {
+                continue;
+            }
+            let restaurant = place.kind == PlaceKind::Restaurant;
+            let anchor = Vec3::new(place.door.x, if restaurant { 7.5 } else { 2.4 }, place.door.y);
+            let distance = anchor.distance(self.cam.eye);
+            let visible_distance = if restaurant { 180.0 } else { 62.0 };
+            if distance > visible_distance || distance < 2.0 {
+                continue;
+            }
+            let projected = vp.project_point3(anchor);
+            if !projected.is_finite() || projected.z <= 0.0 || projected.z >= 1.0 {
+                continue;
+            }
+            let x = (projected.x * 0.5 + 0.5) * w;
+            let y = (0.5 - projected.y * 0.5) * h;
+            if x < 30.0 || x > w - 30.0 || y < 30.0 || y > h - 70.0 {
+                continue;
+            }
+            let alpha = ((visible_distance - distance) / if restaurant { 80.0 } else { 18.0 }).clamp(0.25, 0.95);
+            let font_size = if restaurant { 16.0 } else { 13.0 };
+            let width = ui.fonts[FONT_BOLD].measure(place.name, font_size) + 28.0;
+            ui.rect(x - width * 0.5, y - 13.0, width, 26.0, [0.015, 0.025, 0.045, alpha * 0.82]);
+            ui.rect(x - width * 0.5, y - 13.0, width, 2.0, col3(color, alpha));
+            ui.text(FONT_BOLD, x, y - 6.0, font_size, col3(color, alpha), Align::Center, place.name);
+        }
+    }
+
     fn hud(&mut self, ui: &mut UiRenderer, w: f32, h: f32) {
         let (mx, my, ms) = (22.0, 20.0, 196.0);
         if self.interior.is_none() {
             self.minimap(ui);
-            ui.text(FONT_BOLD, mx + ms * 0.5, my + ms + 34.0, 13.0, [0.72, 0.86, 1.0, 0.82], Align::Center, self.world.district_name(self.player.pos.truncate()));
+            self.world_labels(ui, w, h);
+            ui.text(FONT_BOLD, mx + ms * 0.5, my + ms + 34.0, 13.0, [0.72, 0.86, 1.0, 0.82], Align::Center, self.world.district_name(self.player.pos.xz()));
         }
         ui.text(FONT_UI, mx + ms * 0.5, my + ms + 12.0, 14.0, [1.0, 1.0, 1.0, 0.7], Align::Center, &format!("{} {} · {}", WEEKDAYS[self.day as usize % 7], self.clock_text(), WEATHER[self.weather.min(3)]));
 
@@ -3723,7 +4406,7 @@ impl Game {
             ui.text(FONT_BOLD, w - 30.0, 70.0, 12.0, [1.0, 0.72, 0.25, if blink { 0.9 } else { 0.25 }], Align::Right, "ПОИСК");
         }
         ui.text(FONT_BOLD, w - 26.0, 16.0, 30.0, [1.0, 1.0, 1.0, 0.92], Align::Right, &self.clock_text());
-        ui.text(FONT_UI, w - 26.0, 76.0, 13.0, [1.0, 1.0, 1.0, 0.4], Align::Right, &format!("FPS {}", self.fps as i32));
+        ui.text(FONT_UI, w - 26.0, 76.0, 13.0, [1.0, 1.0, 1.0, 0.82], Align::Right, &format!("FPS {}", self.fps.round() as i32));
 
         // bars
         let bx = 30.0;
@@ -3733,6 +4416,21 @@ impl Game {
         ui.rect(bx - 4.0, by + 8.0, 154.0, 9.0, [0.0, 0.0, 0.0, 0.5]);
         ui.rect(bx, by + 10.5, 146.0 * (self.player.armor / 100.0).clamp(0.0, 1.0), 3.5, col3([0.3, 0.55, 0.95], 1.0));
         ui.text(FONT_BOLD, bx, h - 58.0, 36.0, col3([0.55, 0.95, 0.5], 1.0), Align::Left, &format!("$ {}", money(self.player.money)));
+        ui.text(FONT_UI, bx, h - 122.0, 11.0, [1.0, 0.72, 0.3, 0.9], Align::Left, &format!("ГОЛОД {}%", self.player.hunger as u32));
+        if self.player.hunger < 35.0 && self.interior.is_none() {
+            if let Some(place) = self.places.nearest(Vec2::new(self.player.pos.x, self.player.pos.z), |kind| kind == PlaceKind::Restaurant) {
+                let target = place.access_point();
+                let delta = target - self.player.pos.xz();
+                let heading = self.player.car.and_then(|i| self.cars.get(i)).map_or(self.cam_yaw, |car| car.yaw);
+                let turn = wrap_angle(delta.x.atan2(delta.y) - heading);
+                let direction = if turn.abs() < PI * 0.25 { "ВПЕРЁД" } else if turn.abs() > PI * 0.75 { "ПОЗАДИ" } else if turn > 0.0 { "СПРАВА" } else { "СЛЕВА" };
+                let map_key = short_key(&self.settings.bindings.label(Action::Map));
+                ui.text(FONT_UI, bx, h - 138.0, 11.0, [1.0, 0.66, 0.24, 0.95], Align::Left, &format!("РЕСТОРАН · {} м · {} · {} — карта", delta.length().round() as i32, direction, map_key));
+            }
+        }
+        if self.player.swimming {
+            ui.text(FONT_UI, bx, h - 106.0, 11.0, [0.35, 0.75, 1.0, 0.95], Align::Left, &format!("ВОЗДУХ {}%", self.player.breath as u32));
+        }
         if self.earned_popup > 0.0 {
             let a = (self.earned_popup / 3.0).clamp(0.0, 1.0);
             ui.text(FONT_BOLD, bx + 160.0, h - 52.0, 20.0, col3([0.55, 0.95, 0.5], a), Align::Left, "+");
@@ -3890,6 +4588,7 @@ impl Game {
                 ui.rect_outline(t, t, w - t * 2.0, h - t * 2.0, 16.0, col3([0.5, 0.0, 0.0], a * (1.0 - i as f32 / 7.0) * 0.6));
             }
         }
+        ui.text(FONT_UI, w * 0.5, h - 13.0, 9.0, [0.72, 0.78, 0.86, 0.48], Align::Center, "Создатель не поддерживает всё, что происходит в игре. Всё это вымысел.");
     }
 
     fn clock_text(&self) -> String {
@@ -4019,8 +4718,9 @@ impl Game {
             ui.rect(x, y, 246.0, 78.0, if selected { [0.20, 0.94, 0.85, 0.13] } else { [0.04, 0.07, 0.12, 0.82] });
             ui.rect_outline(x, y, 246.0, 78.0, 1.0, if selected { [0.20, 0.94, 0.85, 0.9] } else { [0.086, 0.18, 0.27, 0.9] });
             ui.text(FONT_BOLD, x + 12.0, y + 8.0, 12.0, [0.20, 0.94, 0.85, 0.95], Align::Left, &format!("СЛОТ {:02}", slot.slot));
-            ui.text(FONT_UI, x + 12.0, y + 30.0, 13.0, if slot.occupied { [0.88, 0.94, 1.0, 0.95] } else { [0.41, 0.54, 0.68, 0.7] }, Align::Left, &slot.name);
-            let detail = if slot.occupied { format!("$ {} · {} мин", money(slot.money), slot.play_time / 60) } else { "ПУСТО".to_owned() };
+            let corrupt = slot.status == shops::SlotStatus::Corrupt;
+            ui.text(FONT_UI, x + 12.0, y + 30.0, 13.0, if corrupt { [1.0, 0.45, 0.4, 0.95] } else if slot.occupied { [0.88, 0.94, 1.0, 0.95] } else { [0.41, 0.54, 0.68, 0.7] }, Align::Left, &slot.name);
+            let detail = if corrupt { slot.error().unwrap_or("Не удалось прочитать сохранение").chars().take(34).collect() } else if slot.occupied { format!("$ {} · {} мин", money(slot.money), slot.play_time / 60) } else { "ПУСТО".to_owned() };
             ui.text(FONT_UI, x + 12.0, y + 54.0, 11.0, [0.55, 0.95, 0.5, 0.8], Align::Left, &detail);
             self.hits.push(Hit { screen: 13, idx: i, rect: [x, y, 246.0, 78.0] });
         }
@@ -4056,6 +4756,11 @@ impl Game {
         }
         self.button(ui, px + 48.0, py + 420.0, 250.0, 46.0, "СЛЕДУЮЩИЙ СКИН", false, 15, 0);
         self.button(ui, px + pw - 298.0, py + 420.0, 250.0, 46.0, "СОХРАНИТЬ ИМЯ", true, 15, 1);
+        ui.text(FONT_UI, px + 48.0, py + 484.0, 13.0, [0.41, 0.54, 0.68, 0.9], Align::Left, "ПРИЧЁСКА · цвет сохраняется вместе с внешностью");
+        const HAIR: [&str; 4] = ["КОРОТКАЯ", "ДЛИННАЯ", "ИРОКОЗ", "ЛЫСЫЙ"];
+        for (i, label) in HAIR.into_iter().enumerate() {
+            self.button(ui, px + 48.0 + i as f32 * 184.0, py + 508.0, 172.0, 36.0, label, i == self.hair_sel, 18, i);
+        }
         self.button(ui, px + pw - 216.0, py + ph - 58.0, 180.0, 38.0, "НАЗАД", false, 3, 0);
     }
 
@@ -4079,33 +4784,6 @@ impl Game {
         self.button(ui, px + pw - 280.0, py + ph - 76.0, 240.0, 42.0, "НАЗАД", false, 16, 1);
     }
 
-    fn guide_ui(&mut self, ui: &mut UiRenderer, _w: f32, _h: f32) {
-        ui_menu::draw_overlay(ui);
-        let (px, py, pw, ph) = (240.0, 100.0, 800.0, 520.0);
-        ui_menu::draw_panel(ui, [px, py, pw, ph]);
-        ui_menu::draw_header(ui, [px, py, pw, ph], "FGA / ОБУЧЕНИЕ", "ГАЙД-ПЛЕЕР");
-        let found = guide::discover();
-        ui.text(FONT_UI, px + 44.0, py + 138.0, 15.0, [0.88, 0.94, 1.0, 0.8], Align::Left, "Положите видео рядом с игрой в папку guide:");
-        ui.text(FONT_BOLD, px + 44.0, py + 172.0, 17.0, [0.20, 0.94, 0.85, 1.0], Align::Left, "guide/guide.mp4 · .webm · .mkv · .mov · .avi");
-        ui.text(FONT_UI, px + 44.0, py + 214.0, 13.0, [0.41, 0.54, 0.68, 0.85], Align::Left, "Также автоматически выбирается первое видео в папке assets/guide/.");
-        match &found {
-            Ok(video) => {
-                ui.text(FONT_BOLD, px + 44.0, py + 274.0, 20.0, [0.55, 0.95, 0.5, 1.0], Align::Left, "ВИДЕО НАЙДЕНО");
-                ui.text(FONT_UI, px + 44.0, py + 310.0, 15.0, [0.88, 0.94, 1.0, 0.85], Align::Left, &video.name);
-            }
-            Err(message) => { ui.text(FONT_UI, px + 44.0, py + 274.0, 15.0, [1.0, 0.72, 0.3, 0.9], Align::Left, message); }
-        }
-        self.button(ui, px + 44.0, py + ph - 82.0, 280.0, 44.0, "ОТКРЫТЬ ПЛЕЕР", found.is_ok(), 18, 0);
-        self.button(ui, px + pw - 284.0, py + ph - 82.0, 240.0, 44.0, "НАЗАД", true, 18, 1);
-    }
-
-    fn launch_guide(&mut self) {
-        match guide::discover().and_then(|video| guide::launch(&video)) {
-            Ok(()) => {}
-            Err(message) => self.toast(&message),
-        }
-    }
-
     fn catalog_row(&mut self, ui: &mut UiRenderer, y: f32, idx: usize, label: &str, price: u32, owned: bool, icon: Option<&str>, screen: u8) {
         let (x, w, h) = (64.0, 436.0, 48.0);
         let selected = self.shop_sel == idx;
@@ -4127,7 +4805,7 @@ impl Game {
         ui_menu::draw_overlay(ui);
         let left = [36.0, 70.0, 492.0, 580.0];
         ui_menu::draw_panel(ui, left);
-        ui_menu::draw_header(ui, left, "FGA / МАГАЗИН", if kind == ShopKind::Weapons { "ОРУЖЕЙНАЯ" } else { "ГАРДЕРОБ" });
+        ui_menu::draw_header(ui, left, "FGA / УСЛУГИ", kind.name());
         ui.text(FONT_BOLD, 1040.0, 30.0, 22.0, [0.55, 0.95, 0.5, 1.0], Align::Right, &format!("$ {}", money(self.player.money)));
         self.button(ui, 1080.0, 24.0, 160.0, 42.0, "ЗАКРЫТЬ", false, 9, 0);
         ui.rect_outline(560.0, 70.0, 684.0, 580.0, 1.0, [0.086, 0.18, 0.27, 1.0]);
@@ -4135,7 +4813,51 @@ impl Game {
         match kind {
             ShopKind::Weapons => self.weapon_shop_ui(ui),
             ShopKind::Clothes => self.clothes_shop_ui(ui),
+            ShopKind::Restaurant => self.restaurant_ui(ui),
+            ShopKind::Dealership => self.dealership_ui(ui),
+            ShopKind::Nuclear => self.nuclear_ui(ui),
         }
+    }
+
+    fn restaurant_ui(&mut self, ui: &mut UiRenderer) {
+        for (index, offer) in shops::FOOD_CATALOG.iter().enumerate() {
+            self.catalog_row(ui, 170.0 + index as f32 * 62.0, index, offer.name, offer.price, false, None, 6);
+        }
+        let Some(offer) = shops::food_offer(self.shop_sel) else { return };
+        ui.text(FONT_BOLD, 592.0, 102.0, 13.0, [0.20, 0.94, 0.85, 1.0], Align::Left, "КУХНЯ / СВЕЖИЕ БЛЮДА");
+        ui.text(FONT_BOLD, 608.0, 190.0, 34.0, [0.88, 0.94, 1.0, 1.0], Align::Left, offer.name);
+        ui.text(FONT_UI, 608.0, 246.0, 18.0, [1.0, 0.72, 0.3, 1.0], Align::Left, &format!("${}", money(offer.price)));
+        ui.text(FONT_UI, 608.0, 300.0, 16.0, [0.72, 0.86, 1.0, 0.85], Align::Left, &format!("+{} сытости · +8 здоровья", offer.satiety as u32));
+        ui.text(FONT_UI, 608.0, 342.0, 15.0, [0.41, 0.54, 0.68, 0.9], Align::Left, &format!("Текущая сытость: {}%", self.player.hunger as u32));
+        self.button(ui, 608.0, 520.0, 300.0, 48.0, "КУПИТЬ И СЪЕСТЬ", true, 8, 0);
+    }
+
+    fn dealership_ui(&mut self, ui: &mut UiRenderer) {
+        for deal in shops::CAR_DEALS.iter() {
+            self.catalog_row(ui, 170.0 + deal.id as f32 * 72.0, deal.id, deal.name, deal.price, self.owned_cars.contains(&deal.id), None, 6);
+        }
+        let Some(deal) = shops::car_deal(self.shop_sel) else { return };
+        let owned = self.owned_cars.contains(&deal.id);
+        ui.text(FONT_BOLD, 592.0, 102.0, 13.0, [0.20, 0.94, 0.85, 1.0], Align::Left, "АВТОСАЛОН / ГОТОВЫЕ АВТОМОБИЛИ");
+        ui.text(FONT_BOLD, 608.0, 178.0, 32.0, [0.88, 0.94, 1.0, 1.0], Align::Left, deal.name);
+        ui.text(FONT_UI, 608.0, 232.0, 17.0, [1.0, 0.72, 0.3, 1.0], Align::Left, &format!("Покупка ${} · продажа ${}", money(deal.price), money(deal.sell_price)));
+        ui.text(FONT_UI, 608.0, 282.0, 15.0, [0.72, 0.86, 1.0, 0.85], Align::Left, "Купленный автомобиль появляется у гаража.");
+        ui.text(FONT_UI, 608.0, 312.0, 15.0, [0.72, 0.86, 1.0, 0.85], Align::Left, "В гараже можно продать автомобиль обратно.");
+        self.button(ui, 608.0, 500.0, 300.0, 48.0, if owned { "ПРОДАТЬ АВТОМОБИЛЬ" } else { "КУПИТЬ АВТОМОБИЛЬ" }, true, 8, 0);
+    }
+
+    fn nuclear_ui(&mut self, ui: &mut UiRenderer) {
+        const TARGETS: [&str; 4] = ["ЦЕНТР ГОРОДА", "ПОЛИЦЕЙСКИЙ УЧАСТОК", "БОЛЬНИЦА", "ОПАСНЫЙ РАЙОН"];
+        for (index, name) in TARGETS.into_iter().enumerate() {
+            self.catalog_row(ui, 170.0 + index as f32 * 62.0, index, name, 0, self.nuclear_target == Some(index), None, 6);
+        }
+        self.catalog_row(ui, 418.0, 4, "ПОДТВЕРДИТЬ ЯДЕРНЫЙ УДАР", 0, false, None, 6);
+        ui.text(FONT_BOLD, 592.0, 102.0, 13.0, [0.76, 1.0, 0.28, 1.0], Align::Left, "СЕКРЕТНЫЙ ТЕРМИНАЛ / БОЕВАЯ ЧАСТЬ");
+        ui.text(FONT_UI, 608.0, 172.0, 16.0, [1.0, 0.72, 0.3, 1.0], Align::Left, "ВНИМАНИЕ: здания в радиусе 95 м будут уничтожены.");
+        ui.text(FONT_UI, 608.0, 204.0, 16.0, [1.0, 0.72, 0.3, 1.0], Align::Left, "Взрыв наносит смертельный урон в радиусе 145 м.");
+        let selected = self.nuclear_target.and_then(|index| TARGETS.get(index)).copied().unwrap_or("ЦЕЛЬ НЕ ВЫБРАНА");
+        ui.text(FONT_BOLD, 608.0, 284.0, 24.0, [0.88, 0.94, 1.0, 1.0], Align::Left, selected);
+        self.button(ui, 608.0, 500.0, 300.0, 48.0, "ЗАПУСТИТЬ", true, 8, 0);
     }
 
     fn weapon_shop_ui(&mut self, ui: &mut UiRenderer) {
@@ -4581,10 +5303,11 @@ impl App {
         self.sync_ime(ime);
         let Some(game) = self.game.as_mut() else { return };
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().clamp(0.0, 0.05);
+        let elapsed = (now - self.last).as_secs_f32();
+        let dt = elapsed.clamp(0.0, 0.05);
         self.last = now;
-        if dt > 0.0 {
-            let inst = 1.0 / dt;
+        if elapsed > 0.0 {
+            let inst = 1.0 / elapsed;
             game.fps = game.fps * 0.9 + inst.min(999.0) * 0.1;
         }
         // window mode changes
@@ -4631,8 +5354,6 @@ const SRC_FILES: &[(&str, &str)] = &[
     ("src/assets_loader.rs", include_str!("assets_loader.rs")),
     ("src/ui_menu.rs", include_str!("ui_menu.rs")),
     ("src/vehicle_radio.rs", include_str!("vehicle_radio.rs")),
-    ("src/guide.rs", include_str!("guide.rs")),
-    ("src/guide_webview.rs", include_str!("guide_webview.rs")),
     ("src/gfx/mod.rs", include_str!("gfx/mod.rs")),
     ("src/gfx/mesh.rs", include_str!("gfx/mesh.rs")),
     ("src/gfx/renderer.rs", include_str!("gfx/renderer.rs")),
@@ -4720,7 +5441,7 @@ fn run_shot(path: &str, mode: &str, size: (u32, u32), seed: u32) {
     };
     let mut game = Game::new(&gpu.device, &gpu.queue, &mut gpu.renderer, &gpu.assets, seed);
     match mode {
-        "play" | "pause" | "settings" | "controls" | "wanted" | "dead" | "radio" | "map" | "weapons" | "clothes" | "slots" | "confirm" | "character" | "cheats" | "guide" | "interior" => {
+        "play" | "pause" | "settings" | "controls" | "wanted" | "dead" | "radio" | "map" | "restaurant_map" | "restaurant" | "weapons" | "clothes" | "slots" | "confirm" | "character" | "cheats" | "interior" | "home" | "pool" | "ocean" | "horror" | "dealer" | "nuclear" | "police_air" => {
             game.start_new();
             game.mode = Mode::Play;
             for _ in 0..70 {
@@ -4737,7 +5458,7 @@ fn run_shot(path: &str, mode: &str, size: (u32, u32), seed: u32) {
                     game.mode = Mode::Controls;
                 }
                 "wanted" => {
-                    for _ in 0..5 { game.player.wanted.report(1.0); }
+                    game.player.wanted.report(15.0);
                     game.overlay_from = Mode::Play;
                     game.mode = Mode::Wanted;
                 }
@@ -4764,6 +5485,34 @@ fn run_shot(path: &str, mode: &str, size: (u32, u32), seed: u32) {
                     game.mode = Mode::Map;
                     game.map.set_waypoint(game.player.pos + Vec3::new(34.0, 0.0, -22.0));
                 }
+                "restaurant_map" => {
+                    game.overlay_from = Mode::Play;
+                    game.mode = Mode::Map;
+                    if let Some(place) = game.places.nearest(
+                        game.player.pos.xz(),
+                        |kind| kind == PlaceKind::Restaurant,
+                    ) {
+                        game.navigate_to(place);
+                    }
+                }
+                "restaurant" => {
+                    game.interior = None;
+                    game.player.hunger = 30.0;
+                    if let Some(place) = game.places.nearest(
+                        game.player.pos.xz(),
+                        |kind| kind == PlaceKind::Restaurant,
+                    ) {
+                        let x = place.door.x;
+                        let z = place.door.y + 18.0;
+                        game.player.pos = Vec3::new(
+                            x,
+                            game.world.ground_height(x, z),
+                            z,
+                        );
+                    }
+                    game.cam_yaw = PI;
+                    game.camera(1.0);
+                }
                 "interior" => {
                     let place = game.places.places.iter().copied().find(|place| matches!(place.kind, PlaceKind::House | PlaceKind::Apartment | PlaceKind::Abandoned));
                     if let Some(place) = place {
@@ -4780,6 +5529,76 @@ fn run_shot(path: &str, mode: &str, size: (u32, u32), seed: u32) {
                 "clothes" => {
                     game.mode = Mode::Shop(ShopKind::Clothes);
                     game.shop_sel = 2;
+                    game.wardrobe.grant(shops::ClothingItem::HoodieCharcoal);
+                    let _ = game.wardrobe.equip(shops::ClothingItem::HoodieCharcoal);
+                    game.wardrobe.set_hair(2, [0.12, 0.08, 0.05, 1.0]);
+                }
+                "home" => {
+                    game.interior = None;
+                    if let Some(home) = game.places.home(&game.world) {
+                        game.player.pos = Vec3::new(
+                            home.door.x,
+                            game.world.ground_height(home.door.x, home.door.y),
+                            home.door.y + 5.0,
+                        );
+                    }
+                    game.cam_yaw = PI;
+                    game.camera(1.0);
+                }
+                "pool" => {
+                    game.interior = None;
+                    if let Some(zone) = game.world.water.iter().find(|zone| zone.kind == world::WaterKind::Pool) {
+                        let x = zone.bb.min.x - 3.0;
+                        let z = (zone.bb.min.y + zone.bb.max.y) * 0.5;
+                        game.player.pos = Vec3::new(x, game.world.ground_height(x, z) + 0.02, z);
+                    }
+                    game.cam_yaw = FRAC_PI_2;
+                    game.camera(1.0);
+                }
+                "ocean" => {
+                    game.interior = None;
+                    if let Some(zone) = game.world.water.iter().find(|zone| zone.kind == world::WaterKind::Ocean) {
+                        game.player.pos = Vec3::new(zone.bb.min.x + 10.0, zone.surface - 0.5, 0.0);
+                        game.player.swimming = true;
+                    }
+                    game.cam_yaw = FRAC_PI_2;
+                    game.camera(1.0);
+                }
+                "horror" => {
+                    if let Some(place) = game.places.places.iter().copied().find(|place| place.kind == PlaceKind::HorrorHouse) {
+                        let states = game.interior_states.get(&place.id).map(Vec::as_slice).unwrap_or(&[]);
+                        game.interior = game.interior_catalog.enter(place, &game.collected_secrets, states);
+                        if let Some(interior) = game.interior.as_mut() {
+                            game.player.pos = interior.spawn_position();
+                            for _ in 0..12 {
+                                interior.update_horror(0.05, game.player.pos);
+                            }
+                        }
+                    }
+                    game.cam_yaw = PI;
+                    game.camera(1.0);
+                }
+                "dealer" => {
+                    game.mode = Mode::Shop(ShopKind::Dealership);
+                    game.overlay_from = Mode::Play;
+                    game.shop_sel = 0;
+                }
+                "nuclear" => {
+                    game.mode = Mode::Shop(ShopKind::Nuclear);
+                    game.overlay_from = Mode::Play;
+                    game.shop_sel = 0;
+                }
+                "police_air" => {
+                    game.interior = None;
+                    game.player.pos = game.world.start;
+                    game.player.wanted.report(15.0);
+                    game.police.reconcile_air(5, game.player.pos);
+                    for _ in 0..90 {
+                        game.police.update_air(1.0 / 60.0, &game.world, game.player.pos, true);
+                    }
+                    game.cam.eye = game.player.pos + Vec3::new(85.0, 62.0, 85.0);
+                    game.cam.target = game.player.pos + Vec3::Y * 12.0;
+                    game.cam.fov = 58.0;
                 }
                 "slots" | "confirm" => {
                     for (i, slot) in game.slots.iter_mut().take(8).enumerate() {
@@ -4806,10 +5625,6 @@ fn run_shot(path: &str, mode: &str, size: (u32, u32), seed: u32) {
                     game.mode = Mode::Cheats;
                     game.cheat_input = "FGA-ARSENAL".to_owned();
                     game.cheats.infinite_ammo = true;
-                }
-                "guide" => {
-                    game.overlay_from = Mode::Menu;
-                    game.mode = Mode::Guide;
                 }
                 _ => {}
             }
@@ -4879,4 +5694,16 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = App::new();
     let _ = event_loop.run_app(&mut app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_shortcuts_include_a_restaurant_route() {
+        assert!(MAP_DESTINATIONS
+            .iter()
+            .any(|(kind, label)| *kind == PlaceKind::Restaurant && *label == "РЕСТОРАН"));
+    }
 }
